@@ -690,6 +690,16 @@ th { color:var(--dim); font-weight:600; font-size:11.5px; letter-spacing:.04em; 
 .composer .send:disabled { opacity:.35; cursor:not-allowed; box-shadow:none; }
 .composer .send.stop { background:var(--bad); box-shadow:0 2px 10px rgba(244,63,94,0.3); }
 .chat-foot { text-align:center; font-size:11px; color:var(--dim); padding:7px 0 0; }
+.chat-foot-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 2px 0; flex-wrap:wrap; }
+.chat-foot-bar .chat-foot-hint { font-size:11px; color:var(--dim); }
+.model-sel-wrap { width:218px; flex-shrink:0; }
+.pg-head-controls { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+.pg-model-wrap { width:196px; flex-shrink:0; }
+.ui-sel.compact .ui-sel-btn { padding:5px 9px 5px 8px; border-radius:9px; font-size:12px; min-height:30px; gap:6px; }
+.ui-sel.compact .ui-sel-ic { width:18px; height:18px; border-radius:5px; }
+.ui-sel.compact .ui-sel-ic svg { width:11px; height:11px; }
+.ui-sel.compact .ui-sel-chev { width:13px; height:13px; }
+.ui-sel.drop-up .ui-sel-pop { top:auto; bottom:calc(100% + 6px); transform-origin:bottom center; }
 
 /* ── 待发消息队列 ── */
 .send-queue { flex-shrink:0; padding:6px 4px 0; width:100%; max-width:860px; margin:0 auto; }
@@ -1036,7 +1046,7 @@ function toastQuick(message, ok = true, ms = 3000) {
 const toast = async (message, title = '提示') => { await modal({ title, message, cancelText: '关闭' }); };
 
 /* ── 通用自定义下拉菜单增强器（保留原生 select 兼容自动化与表单，双向同步） ── */
-function enhanceSelect(sel, { icon = '', searchPlaceholder = '搜索选项…', searchable = true } = {}) {
+function enhanceSelect(sel, { icon = '', searchPlaceholder = '搜索选项…', searchable = true, compact = false, dropUp = false } = {}) {
   if (!sel || sel.dataset.uiEnhanced) return;
   sel.dataset.uiEnhanced = '1';
   const defIcon = icon || '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>';
@@ -1045,7 +1055,7 @@ function enhanceSelect(sel, { icon = '', searchPlaceholder = '搜索选项…', 
   const checkSvg = '<svg class="uso-chk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
 
   const wrap = document.createElement('div');
-  wrap.className = 'ui-sel';
+  wrap.className = 'ui-sel' + (compact ? ' compact' : '') + (dropUp ? ' drop-up' : '');
   sel.parentNode.insertBefore(wrap, sel);
   sel.classList.add('sr-select');
   wrap.appendChild(sel);
@@ -1579,9 +1589,10 @@ async function orchSend() {
   let leftPage = false;
 
   try {
+    const selectedModel = $('#chat-model-sel')?.value || getSelectedModel('chat');
     const resp = await fetch(`/orchestrator/sessions/${sid}/chat/stream`, {
       method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({text}), signal: myAbort.signal,
+      body: JSON.stringify({text, model: selectedModel}), signal: myAbort.signal,
     });
     if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
     const reader = resp.body.getReader(), dec = new TextDecoder();
@@ -1791,6 +1802,51 @@ const DOC_GENRES = [
   {key:'custom', label:'自定义（自定块长/重叠）'},
 ];
 let PG_AGENT_ID = null;
+let AVAILABLE_MODELS = null;
+const MODEL_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M5 19l.8 2.2L8 22l-2.2.8L5 25" transform="scale(0.85) translate(1,-1)"/></svg>';
+
+async function loadAvailableModels() {
+  if (Array.isArray(AVAILABLE_MODELS) && AVAILABLE_MODELS.length) return AVAILABLE_MODELS;
+  try {
+    const d = await api('/models');
+    AVAILABLE_MODELS = Array.isArray(d?.models) && d.models.length ? d.models : [];
+  } catch {
+    AVAILABLE_MODELS = [];
+  }
+  return AVAILABLE_MODELS;
+}
+
+function getSelectedModel(scope) {
+  const key = scope === 'pg' ? 'aws-model-pg' : 'aws-model-chat';
+  const saved = localStorage.getItem(key) || '';
+  if (scope === 'pg') return saved; // '' 表示跟随 Agent 默认
+  if (saved && Array.isArray(AVAILABLE_MODELS) && AVAILABLE_MODELS.some(m => m.id === saved)) return saved;
+  const def = Array.isArray(AVAILABLE_MODELS) ? (AVAILABLE_MODELS.find(m => m.default) || AVAILABLE_MODELS[0]) : null;
+  return def ? def.id : saved;
+}
+
+function setSelectedModel(scope, val) {
+  const key = scope === 'pg' ? 'aws-model-pg' : 'aws-model-chat';
+  localStorage.setItem(key, val || '');
+}
+
+async function mountModelSwitcher(selEl, scope, { allowDefault = false, dropUp = false } = {}) {
+  if (!selEl) return;
+  const models = await loadAvailableModels();
+  const cur = getSelectedModel(scope);
+  const opts = [];
+  if (allowDefault) {
+    opts.push(`<option value="" ${!cur ? 'selected' : ''}>模型：跟随 Agent 默认</option>`);
+  }
+  for (const m of models) {
+    const selected = (cur === m.id) || (!allowDefault && !cur && m.default);
+    const tag = m.provider ? ` data-tag="${esc(m.provider)}"` : '';
+    opts.push(`<option value="${esc(m.id)}"${tag} ${selected ? 'selected' : ''}>${esc(m.label || m.id)}</option>`);
+  }
+  selEl.innerHTML = opts.join('') || '<option value="">默认模型</option>';
+  selEl.addEventListener('change', () => setSelectedModel(scope, selEl.value));
+  enhanceSelect(selEl, { icon: MODEL_ICON_SVG, searchable: false, compact: true, dropUp });
+}
 
 const views = {
 chat: async () => {
@@ -1818,11 +1874,17 @@ chat: async () => {
               <button class="send stop hidden" id="orch-stop" title="中断生成" onclick="orchStop()" style="width:auto;padding:0 13px"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span>停止</span></button>
               <button class="send" id="orch-go" title="发送" onclick="orchSend()" style="width:auto;padding:0 14px"><span>发送</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button>
             </div>
-            <div class="chat-foot">通用主 Agent · 处理中可继续发消息，它们会进入上方队列，可编辑或删除</div>
+            <div class="chat-foot-bar">
+              <div class="model-sel-wrap">
+                <select id="chat-model-sel" aria-label="选择对话模型"></select>
+              </div>
+              <div class="chat-foot-hint">通用主 Agent · 处理中可继续发消息，它们会进入上方队列，可编辑或删除</div>
+            </div>
           </div>
         </div>
       </div>
     </div>`;
+  mountModelSwitcher($('#chat-model-sel'), 'chat', { allowDefault: false, dropUp: true });
   // 恢复上次会话（含页面刷新后的持久化会话 ID）
   await orchLoadSessions();
   if (!document.querySelector('#orch-body')) return;
@@ -2051,7 +2113,10 @@ playground: async () => {
         <div class="dot"></div>
         <div class="who">运行调试</div>
         <div class="pg-head-desc" id="pg-head-desc">${esc(cur?.description || '')}</div>
-        <div class="st">
+        <div class="st pg-head-controls">
+          <div class="pg-model-wrap">
+            <select id="pg-model-sel" aria-label="选择调试模型"></select>
+          </div>
           <select id="pg-ag" class="sr-select" aria-label="选择测试 Agent">${list.map(a=>`<option value="${a.id}" ${a.id===selId?'selected':''}>${esc(a.name)} v${a.version}</option>`).join('') || '<option value="">暂无 Agent</option>'}</select>
           <div class="pg-picker" id="pg-picker">
             <button type="button" class="pg-picker-btn" id="pg-picker-btn" aria-haspopup="listbox" aria-expanded="false">
@@ -2078,6 +2143,8 @@ playground: async () => {
       </div>
     </div>
   </div>`;
+
+  mountModelSwitcher($('#pg-model-sel'), 'pg', { allowDefault: true, dropUp: false });
 
   const syncPickerUI = (id) => {
     const a = list.find(x => x.id === id);
@@ -3272,9 +3339,10 @@ async function pgRun() {
   renderPGChat();
   const refreshLive = () => { if (PG_AGENT_ID === aid) renderPGChat(); };
   try {
+    const pgModel = $('#pg-model-sel')?.value ?? getSelectedModel('pg');
     const resp = await fetch(`/agents/${aid}/playground/stream`, {
       method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({input: text, history}),
+      body: JSON.stringify({input: text, history, model: pgModel}),
     });
     if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
     const reader = resp.body.getReader(), dec = new TextDecoder();

@@ -173,7 +173,15 @@ def build_execution_plan(db: Session, agent: Agent) -> list[dict]:
     return plan
 
 
-def run_agent(db: Session, agent: Agent, input_text: str, use_rag: bool = True, on_event=None, history: list[dict] | None = None) -> AgentRun:
+def run_agent(
+    db: Session,
+    agent: Agent,
+    input_text: str,
+    use_rag: bool = True,
+    on_event=None,
+    history: list[dict] | None = None,
+    model: str = "",
+) -> AgentRun:
     run = AgentRun(id=new_id("run"), agent_id=agent.id, agent_version=agent.version, input_text=input_text)
     db.add(run)
     db.flush()
@@ -185,7 +193,9 @@ def run_agent(db: Session, agent: Agent, input_text: str, use_rag: bool = True, 
     if _pc.get("_agent_mode") != "legacy":
         from . import agent_loop
 
-        result = agent_loop.run_agent_loop(db, agent, input_text, on_event=on_event, history=history)
+        result = agent_loop.run_agent_loop(
+            db, agent, input_text, on_event=on_event, history=history, model_override=model,
+        )
         run.output_text = result["answer"]
         run.status = result["status"]
         run.steps = result["steps"]
@@ -252,7 +262,7 @@ def run_agent(db: Session, agent: Agent, input_text: str, use_rag: bool = True, 
                 gw = ModelGateway(db)
                 reply, usage, used = gw.complete(
                     system, [{"role": "user", "content": input_text}],
-                    model=agent.model, budget_tokens=agent.plugin_config.get("_budget_tokens"),
+                    model=(model or agent.model), budget_tokens=agent.plugin_config.get("_budget_tokens"),
                 )
                 usage_total["input_tokens"] += usage.get("input_tokens", 0)
                 usage_total["output_tokens"] += usage.get("output_tokens", 0)

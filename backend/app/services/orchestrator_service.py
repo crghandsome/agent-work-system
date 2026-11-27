@@ -417,7 +417,7 @@ def wants_plugin_design(text: str) -> bool:
 
 
 def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
-                message_id: str = "", cancel_event=None, event_sink=None):
+                message_id: str = "", cancel_event=None, event_sink=None, model: str = ""):
     """主 Agent 流式对话（队列驱动 + 可中断）。
 
     event_sink: 可选回调，供后台执行器把子 Agent 实时事件直接写入 SSE 缓冲。
@@ -428,6 +428,7 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
     - 事件: status|delegation|reasoning|content|done|canceled
     """
     from ..providers.llm import GatewayUnavailableError, stream_llm
+    from .model_gateway import resolve_model_endpoint
 
     trace_id = session.trace_id or a2a_service.new_trace_id()
 
@@ -479,14 +480,16 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
             _sum_reason: list[str] = []
             if out["state"] == "completed":
                 summary_system = GENERAL_SYSTEM + "\n\n你已获得专业 Agent 的处理结果，请据此给用户一个清晰、简洁的最终回答，并说明结论来自哪个 Agent。"
-                _scfg = get_settings()
+                _sum_base, _sum_key, _sum_mid, _sum_extra, _sum_max = resolve_model_endpoint(model)
                 _sum_reply = []
                 ok_stream = False
                 for _kind, _text in stream_llm(
-                    _scfg.anthropic_base_url, _scfg.anthropic_auth_token, _scfg.anthropic_model,
+                    _sum_base, _sum_key, _sum_mid,
                     summary_system,
                     [{"role": "user", "content":
                       f"用户问题：{user_text}\n\n专业 Agent「{target}」的处理结果：\n{reply}\n\n请综合回复用户。"}],
+                    extra_body=_sum_extra,
+                    max_tokens=_sum_max,
                 ):
                     if canceled():
                         break
@@ -505,6 +508,7 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
                         summary_system,
                         [{"role": "user", "content":
                           f"用户问题：{user_text}\n\n专业 Agent「{target}」的处理结果：\n{reply}\n\n请综合回复用户。"}],
+                        model=model,
                     )
                     reply = "" if "[mock-llm]" in raw else (raw or reply)
             sum_reasoning_total = "".join(_sum_reason).strip()
@@ -580,30 +584,38 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
 
     stream_ok = False
     s = get_settings()
-    if s.anthropic_auth_token and s.anthropic_base_url:
-        chain = [s.anthropic_model] + [m for m in _CATALOG if m != s.anthropic_model]
-        for mid in chain:
-            if canceled():
-                break
-            try:
-                gen = stream_llm(s.anthropic_base_url, s.anthropic_auth_token, mid, system, msgs)
-                for kind, text in gen:
-                    if canceled():
-                        yield sse({"type": "canceled", "message_id": message_id,
-                                   "partial": "".join(content_full)})
-                        return
-                    if kind == "reasoning":
-                        reasoning_full.append(text)
-                        yield sse({"type": "reasoning", "delta": text})
-                    elif kind == "content":
-                        content_full.append(text)
-                        yield sse({"type": "content", "delta": text})
-                stream_ok = True
-                break
-            except GatewayUnavailableError:
-                break
-            except Exception:
-                continue
+    requested = (model or "").strip() or s.anthropic_model
+    chain = [requested] + [m for m in _CATALOG if m != requested and _CATALOG[m] == "openai"]
+    broken_hosts: set[str] = set()
+    for mid in chain:
+        if canceled():
+            break
+        base_url, api_key, resolved_mid, extra_body, max_tokens = resolve_model_endpoint(mid)
+        if not api_key or not base_url or base_url in broken_hosts:
+            continue
+        try:
+            gen = stream_llm(
+                base_url, api_key, resolved_mid, system, msgs,
+                extra_body=extra_body, max_tokens=max_tokens,
+            )
+            for kind, text in gen:
+                if canceled():
+                    yield sse({"type": "canceled", "message_id": message_id,
+                               "partial": "".join(content_full)})
+                    return
+                if kind == "reasoning":
+                    reasoning_full.append(text)
+                    yield sse({"type": "reasoning", "delta": text})
+                elif kind == "content":
+                    content_full.append(text)
+                    yield sse({"type": "content", "delta": text})
+            stream_ok = True
+            break
+        except GatewayUnavailableError:
+            broken_hosts.add(base_url)
+            continue
+        except Exception:
+            continue
 
     if canceled():
         yield sse({"type": "canceled", "message_id": message_id, "partial": "".join(content_full)})
@@ -656,7 +668,7 @@ def _delegate_design(db: Session, designer_key: str, user_text: str, trace_id: s
     }
 
 
-def chat(db: Session, session: OrchestratorSession, user_text: str) -> dict:
+def chat(db: Session, session: OrchestratorSession, user_text: str, model: str = "") -> dict:
     """一轮主 Agent 对话。返回 {reply, delegations, trace_id}。"""
     from . import agent_store
 
@@ -786,7 +798,7 @@ def chat(db: Session, session: OrchestratorSession, user_text: str) -> dict:
                 rag_block = "\n\n知识库检索结果：\n" + "\n---\n".join(f"[{h['title']}] {h['text']}" for h in hits)
         except Exception:
             pass
-        raw, usage, _used = ModelGateway(db).complete(direct_system + rag_block + tool_block, msgs)
+        raw, usage, _used = ModelGateway(db).complete(direct_system + rag_block + tool_block, msgs, model=model)
         reasoning_total = usage.get("reasoning_content", "")
         reply = "" if "[mock-llm]" in raw else raw
         if not reply:

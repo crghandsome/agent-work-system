@@ -249,6 +249,15 @@ class DialogStartOut(BaseModel):
 
 class DialogReplyIn(BaseModel):
     text: str
+    model: str = ""  # 可选：智能对话指定模型 ID
+
+
+@router.get("/models")
+def get_available_models():
+    """返回已配置的可用 LLM 模型列表（供前端智能对话与 Playground 切换模型）。"""
+    from ..services.model_gateway import list_available_models
+
+    return {"models": list_available_models()}
 
 
 class DialogOut(BaseModel):
@@ -776,7 +785,7 @@ def playground(agent_id: str, body: RunCreate, db: Session = Depends(get_db)):
     agent = db.query(Agent).filter(Agent.id == agent_id).order_by(Agent.version.desc()).first()
     if not agent:
         raise HTTPException(404, "Agent 不存在")
-    run = market_service.run_playground(db, agent, body.input, history=body.history)
+    run = market_service.run_playground(db, agent, body.input, history=body.history, model=body.model)
     db.commit()
     return run
 
@@ -794,6 +803,7 @@ def playground_stream(agent_id: str, body: RunCreate, db: Session = Depends(get_
     agent_snapshot = agent
     text = body.input
     history = body.history
+    model_override = body.model
 
     def frame(obj: dict) -> str:
         return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
@@ -802,7 +812,9 @@ def playground_stream(agent_id: str, body: RunCreate, db: Session = Depends(get_
         bg = get_session_factory()()
         try:
             a = bg.query(Agent).filter(Agent.id == agent_id).order_by(Agent.version.desc()).first()
-            run = market_service.run_playground(bg, a, text, on_event=emit, history=history)
+            run = market_service.run_playground(
+                bg, a, text, on_event=emit, history=history, model=model_override,
+            )
             bg.commit()
             emit({"type": "done", "status": run.status, "output": run.output_text,
                   "steps": run.steps, "token_usage": run.token_usage})
@@ -1435,7 +1447,7 @@ def orch_chat(sid: str, body: DialogReplyIn, db: Session = Depends(get_db)):
     s = db.query(OrchestratorSession).filter(OrchestratorSession.id == sid).first()
     if not s:
         raise HTTPException(404, "会话不存在")
-    result = orchestrator_service.chat(db, s, body.text)
+    result = orchestrator_service.chat(db, s, body.text, model=body.model)
     db.commit()
     return OrchOut(session_id=sid, reply=result["reply"], delegations=result["delegations"],
                    trace_id=result["trace_id"], title=s.title, history=s.history,
@@ -1460,6 +1472,7 @@ def orch_chat_stream(sid: str, body: DialogReplyIn, db: Session = Depends(get_db
     if not s:
         raise HTTPException(404, "会话不存在")
     msg = queue.submit(sid, body.text)
+    selected_model = (body.model or "").strip()
 
     def frame(obj: dict) -> str:
         return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
@@ -1488,7 +1501,7 @@ def orch_chat_stream(sid: str, body: DialogReplyIn, db: Session = Depends(get_db
                     if payload.get("phase") == "sub":
                         queue.append_event(msg.id, payload)
                 for ev in orchestrator_service.chat_stream(
-                    bg_db, bg_s, msg.text, msg.id, msg.cancel, event_sink=_sink
+                    bg_db, bg_s, msg.text, msg.id, msg.cancel, event_sink=_sink, model=selected_model
                 ):
                     # chat_stream yield 的是 SSE 帧字符串（data: ...），转成 dict 存入缓冲
                     try:

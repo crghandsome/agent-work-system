@@ -8,13 +8,73 @@ from __future__ import annotations
 from ..config import get_settings
 from .audit_service import record_usage
 
-# 平台模型目录：id → 形态（网关为 OpenAI 兼容；fallback 链按序尝试，全部失败才降级 mock）
+# 平台模型目录：id → 形态（网关为 OpenAI 兼容；fallback 链按序尝试，全部失败才降级）
 MODEL_CATALOG: dict[str, str] = {
     "MiniMax-M3.1-Flash": "openai",
     "MiniMax-M3": "openai",
     "MiniMax-M2.7": "openai",
     "MiniMax-M2.5": "openai",
+    "qwen4-max": "qwen",
 }
+
+
+def resolve_model_endpoint(model: str = "") -> tuple[str, str, str, dict | None, int | None]:
+    """根据模型 ID 解析对应的 (base_url, api_key, resolved_model, extra_body, max_tokens)。
+
+    max_tokens=0 表示不传 max_tokens，交由服务端默认上限。
+    """
+    s = get_settings()
+    target = (model or "").strip() or s.anthropic_model
+    is_qwen = (
+        (s.qwen_model and target.lower() == s.qwen_model.lower())
+        or target.lower().startswith("qwen")
+    )
+    if is_qwen and s.qwen_base_url and s.qwen_api_key:
+        return (
+            s.qwen_base_url,
+            s.qwen_api_key,
+            target,
+            {"enable_thinking": True},
+            0,
+        )
+    return (
+        s.anthropic_base_url,
+        s.anthropic_auth_token,
+        target,
+        None,
+        None,
+    )
+
+
+def list_available_models() -> list[dict]:
+    """返回前端可选的模型列表（仅包含已配置密钥的 Provider）。"""
+    s = get_settings()
+    models: list[dict] = []
+    if s.anthropic_base_url and s.anthropic_auth_token:
+        models.append({
+            "id": s.anthropic_model,
+            "label": s.anthropic_model,
+            "provider": "MiniMax",
+            "thinking": True,
+            "default": True,
+        })
+    if s.qwen_base_url and s.qwen_api_key:
+        models.append({
+            "id": s.qwen_model,
+            "label": f"{s.qwen_model} · 深度思考",
+            "provider": "Qwen",
+            "thinking": True,
+            "default": not models,
+        })
+    if not models:
+        models.append({
+            "id": s.anthropic_model,
+            "label": s.anthropic_model,
+            "provider": "Default",
+            "thinking": False,
+            "default": True,
+        })
+    return models
 
 
 class ModelGateway:
@@ -29,26 +89,33 @@ class ModelGateway:
         from ..providers.llm import GatewayUnavailableError, OpenAICompatLLM
 
         s = get_settings()
-        requested = model or s.anthropic_model
-        # 请求模型不在目录（或已失效）时，目录中其余模型构成 fallback 链
-        chain = [requested] + [m for m in MODEL_CATALOG if m != requested]
+        requested = (model or "").strip() or s.anthropic_model
+        # 请求模型优先，其余已配置模型作为 fallback
+        fallbacks = [m for m in MODEL_CATALOG if m != requested and MODEL_CATALOG[m] == "openai"]
+        chain = [requested] + fallbacks
         last_err: Exception | None = None
+        broken_hosts: set[str] = set()
         for mid in chain:
-            if not s.anthropic_auth_token or not s.anthropic_base_url:
-                break  # 未配网关 → mock
+            base_url, api_key, resolved_mid, extra_body, max_tokens = resolve_model_endpoint(mid)
+            if not api_key or not base_url or base_url in broken_hosts:
+                continue
             try:
-                llm = OpenAICompatLLM(s.anthropic_base_url, s.anthropic_auth_token, mid)
+                llm = OpenAICompatLLM(
+                    base_url, api_key, resolved_mid,
+                    extra_body=extra_body, max_tokens=max_tokens,
+                )
                 text, usage = llm.complete(system, messages)
                 if budget_tokens and (usage.get("output_tokens", 0) > budget_tokens):
                     raise RuntimeError(f"输出 {usage.get('output_tokens')} 超预算 {budget_tokens}")
                 if self.db is not None:
                     record_usage(self.db, "llm", "llm_token", input_tokens=usage.get("input_tokens", 0),
                                  output_tokens=usage.get("output_tokens", 0))
-                return text, usage, mid
+                return text, usage, resolved_mid
             except GatewayUnavailableError as exc:
-                # 服务级不可用：同一网关的其他模型也不可用，立即熔断
+                # 同一网关不可用时熔断该网关，但不影响不同网关的 fallback
+                broken_hosts.add(base_url)
                 last_err = exc
-                break
+                continue
             except Exception as exc:  # noqa: BLE001 — 单模型失效可继续下一个
                 last_err = exc
                 continue

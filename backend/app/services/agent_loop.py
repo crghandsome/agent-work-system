@@ -156,7 +156,7 @@ def _prepare_plugin_context(db, agent, goal: str) -> tuple[str, list[dict], obje
 
 def run_agent_loop(
     db: Session, agent, goal: str, *, max_steps: int = 8, on_event=None,
-    history: list[dict] | None = None,
+    history: list[dict] | None = None, model_override: str = "",
 ) -> dict:
     """执行 ReAct 循环，返回 {answer, steps, status}。
 
@@ -216,12 +216,13 @@ def run_agent_loop(
     delivered_files: list[dict] = []   # 本次运行交付的文件
     call_counts: dict[str, int] = {}   # 工具调用次数（检测循环）
 
+    effective_model = (model_override or "").strip() or (agent.model or "")
     for i in range(max_steps):
         step_no = len(plugin_traces) + i + 1
-        decision = _decide(db, full_system, messages, model=agent.model or "", emit=emit)
+        decision = _decide(db, full_system, messages, model=effective_model, emit=emit)
         if not decision:
             # LLM 决策失败：降级用一次普通回答
-            raw, _, _ = ModelGateway(db).complete(identity, messages, model=agent.model or "")
+            raw, _, _ = ModelGateway(db).complete(identity, messages, model=effective_model)
             answer = "" if "[mock-llm]" in raw else raw
             status = "succeeded" if answer else "failed"
             steps.append({"step": "fallback", "index": step_no, "thought": "",

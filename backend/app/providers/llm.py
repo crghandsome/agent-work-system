@@ -70,18 +70,34 @@ def split_stream_chunk(text: str, state: dict) -> tuple[str, str]:
     return think, body
 
 
-def stream_llm(base_url: str, token: str, model: str, system: str, messages: list[dict]):
+def stream_llm(
+    base_url: str,
+    token: str,
+    model: str,
+    system: str,
+    messages: list[dict],
+    *,
+    extra_body: dict | None = None,
+    max_tokens: int | None = None,
+):
     """流式调用 OpenAI 兼容 /chat/completions（SSE）。
 
     产出 (kind, text)：kind ∈ {reasoning, content, usage, done}。
     思考链优先阶段：<think> 阶段产出 reasoning；正文阶段产出 content。
+    max_tokens=0 表示不传 max_tokens（交由服务端默认上限，适配 Qwen 等模型）。
     """
     headers = {"Authorization": f"Bearer {token}", "content-type": "application/json"}
-    payload = {
-        "model": model, "max_tokens": get_settings().llm_max_tokens,
-        "stream": True, "stream_options": {"include_usage": True},
+    payload: dict = {
+        "model": model,
+        "stream": True,
+        "stream_options": {"include_usage": True},
         "messages": ([{"role": "system", "content": system}] if system else []) + messages,
     }
+    effective_max = get_settings().llm_max_tokens if max_tokens is None else max_tokens
+    if effective_max > 0:
+        payload["max_tokens"] = effective_max
+    if extra_body:
+        payload.update(extra_body)
     state = {"in_think": False, "carry": ""}
     with httpx.Client(timeout=180) as client:
         with client.stream("POST", f"{base_url.rstrip('/')}/chat/completions", headers=headers, json=payload) as resp:
@@ -131,18 +147,64 @@ class LLMProvider(ABC):
 class OpenAICompatLLM(LLMProvider):
     """OpenAI 兼容 /v1/chat/completions。base_url 形如 https://host/v1。"""
 
-    def __init__(self, base_url: str, token: str, model: str):
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        model: str,
+        *,
+        extra_body: dict | None = None,
+        max_tokens: int | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.model = model
+        self.extra_body = extra_body
+        self.max_tokens = max_tokens
 
     def complete(self, system: str, messages: list[dict]) -> tuple[str, dict]:
+        # 深度思考模型（如 Qwen enable_thinking=True）要求流式调用，内部聚合后返回
+        if self.extra_body and self.extra_body.get("enable_thinking"):
+            reasoning_parts: list[str] = []
+            content_parts: list[str] = []
+            usage: dict = {}
+            for kind, chunk in stream_llm(
+                self.base_url,
+                self.token,
+                self.model,
+                system,
+                messages,
+                extra_body=self.extra_body,
+                max_tokens=self.max_tokens,
+            ):
+                if kind == "reasoning":
+                    reasoning_parts.append(chunk)
+                elif kind == "content":
+                    content_parts.append(chunk)
+                elif kind == "usage":
+                    try:
+                        usage = json.loads(chunk) or {}
+                    except json.JSONDecodeError:
+                        usage = {}
+            usage_out = {
+                "input_tokens": usage.get("prompt_tokens", 0),
+                "output_tokens": usage.get("completion_tokens", 0),
+            }
+            reasoning = "".join(reasoning_parts).strip()
+            if reasoning:
+                usage_out["reasoning_content"] = reasoning
+            return "".join(content_parts).strip(), usage_out
+
         headers = {"Authorization": f"Bearer {self.token}", "content-type": "application/json"}
-        payload = {
+        payload: dict = {
             "model": self.model,
-            "max_tokens": get_settings().llm_max_tokens,
             "messages": ([{"role": "system", "content": system}] if system else []) + messages,
         }
+        effective_max = get_settings().llm_max_tokens if self.max_tokens is None else self.max_tokens
+        if effective_max > 0:
+            payload["max_tokens"] = effective_max
+        if self.extra_body:
+            payload.update(self.extra_body)
         with httpx.Client(timeout=120) as client:
             last_exc: Exception | None = None
             data = None

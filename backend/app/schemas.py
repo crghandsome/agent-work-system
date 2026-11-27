@@ -83,6 +83,7 @@ class RunCreate(BaseModel):
     input: str
     use_rag: bool = True
     history: list[dict] = Field(default_factory=list)  # 多轮对话历史 [{role, content}]
+    model: str = ""  # 可选：覆盖 Agent 默认模型（Playground 切换模型用）
 
 
 class RunOut(BaseModel):

@@ -21,10 +21,14 @@ class Settings(BaseSettings):
     qdrant_port: int = 26334
     qdrant_collection: str = "aws_chunks"
 
-    # LLM（Anthropic 兼容 API）
+    # LLM（Anthropic / OpenAI 兼容 API）
     anthropic_base_url: str = ""
     anthropic_auth_token: str = ""
     anthropic_model: str = "MiniMax-M3.1-Flash"
+    # Qwen 深度思考模型（OpenAI 兼容模式）
+    qwen_base_url: str = ""
+    qwen_api_key: str = ""
+    qwen_model: str = "qwen4-max"
     # 上下文窗口：单次输出上限与对话历史保留条数（MiniMax 支持 200K 上下文）
     llm_max_tokens: int = 128000       # 单次输出 max_tokens，避免长报告被截断
     llm_history_limit: int = 100       # 对话历史保留条数（0=不截断）
