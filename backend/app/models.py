@@ -357,3 +357,21 @@ class PmoAuditLog(Base):
     actor: Mapped[str] = mapped_column(String(64), default="ai-pmo")
     detail: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PmoMember(Base):
+    """AI PMO 团队人员能力画像表：供排期匹配、负载感知与结项绩效沉淀。"""
+
+    __tablename__ = "pmo_members"
+
+    member_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64))
+    role: Mapped[str] = mapped_column(String(64), default="研发工程师")
+    level: Mapped[str] = mapped_column(String(16), default="Mid")  # Junior | Mid | Senior | Lead
+    skills_tags: Mapped[list] = mapped_column(JSON, default=list)
+    current_load: Mapped[int] = mapped_column(Integer, default=0)
+    available: Mapped[bool] = mapped_column(Boolean, default=True)
+    on_time_rate: Mapped[int] = mapped_column(Integer, default=100)  # 0~100 百分比
+    avg_rework_count: Mapped[int] = mapped_column(Integer, default=0)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

@@ -79,10 +79,10 @@
 - [x] MySQL 新增 `pmo_projects`、`pmo_tasks`、`pmo_audit_logs` 三张状态机表
 - [x] 落地 `skills/requirement-feasibility/`（含评分表、工期规则、卡片模板与 MySQL 脚本）并完成 E2E 验证
 
-### 阶段 2：人员画像 + Skill 2 排期派发 + 组建 PMO 团队（预计 1 次迭代）
-- [ ] 在 `models.py` 新增 `pmo_members` 人员能力画像表（并提供轻量初始化/管理脚本，支持管理者在对话里增删改成员）
-- [ ] 落地 `skills/execution-planning/`：读取已 `APPROVED` 项目 → 询问管理者人员当前忙闲与请假情况 → 按 `difficulty_grade` 匹配对应层级员工 → 强制锁定每条子任务的 `dod_criteria` 与 `deadline` → 批量落库 `pmo_tasks`
-- [ ] 在控制台组装 **子 Agent 1（`pmo-planner`）**，跑通「提需求 → 立项评估 → 确认立项 → 问人排期 → 批量建单」完整前半环
+### 阶段 2：人员画像 + Skill 2 排期派发 + 组建 PMO 专员（✅ 已完成）
+- [x] 在 `models.py` 新增 `pmo_members` 人员能力画像表（支持管理者在对话里随时增删改成员）
+- [x] 落地 `skills/execution-planning/`：读取已 `APPROVED` 项目 → 询问管理者人员当前忙闲与请假情况 → 按 `difficulty_grade` 匹配对应层级员工 → 强制锁定每条子任务的 `dod_criteria` 与 `deadline` → 批量落库 `pmo_tasks`（含员工 `ack` 确认跃迁）
+- [x] 在控制台组装 **子 Agent 1（`pmo-planner`）**（挂载 `requirement-feasibility` + `execution-planning` + `memory_simple` + `pii_guard`），完成阶段 1+2 全链路 MySQL 状态机 E2E 验证
 
 ### 阶段 3：内环质检 + 巡检熔断 + 知识库归档（预计 1～2 次迭代）
 - [ ] 落地 `skills/deliverable-audit/`（支持读取本地上传文件/知识库文档/链接，按 DoD 逐条打分，Fail 自动打回，Pass 输出 3 句话摘要）
