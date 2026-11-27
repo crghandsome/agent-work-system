@@ -15,6 +15,7 @@ MODEL_CATALOG: dict[str, str] = {
     "MiniMax-M2.7": "openai",
     "MiniMax-M2.5": "openai",
     "qwen4-max": "qwen",
+    "qwen3.8-flash": "qwen",
 }
 
 
@@ -33,7 +34,7 @@ def resolve_model_endpoint(model: str = "") -> tuple[str, str, str, dict | None,
         return (
             s.qwen_base_url,
             s.qwen_api_key,
-            target,
+            target.lower(),
             {"enable_thinking": True},
             0,
         )
@@ -66,6 +67,14 @@ def list_available_models() -> list[dict]:
             "thinking": True,
             "default": not models,
         })
+        if s.qwen_model.lower() != "qwen3.8-flash":
+            models.append({
+                "id": "qwen3.8-flash",
+                "label": "Qwen3.8-Flash · 极速思考",
+                "provider": "Qwen",
+                "thinking": True,
+                "default": False,
+            })
     if not models:
         models.append({
             "id": s.anthropic_model,
