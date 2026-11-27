@@ -1290,17 +1290,15 @@ async function orchDelete(sid) {
     orchSessions = orchSessions.filter(s => s.session_id !== sid);
     delete ORCH_QUEUES[sid];
     if (sid === orch.id) {
-      // 当前会话被删：直接切换到列表首项或新建，不用旧的 orch.id 状态
+      orchStop(false);
+      // 当前会话被删：列表有其余会话时完整切换（拉取历史并更新 localStorage）；为空时不自动建空会话，等发送时再按需创建
       orch = { id: null, title: '新对话', loading: false, messageId: null };
       if (orchSessions.length) {
-        const s = orchSessions[0];
-        orch = { id: s.session_id, title: s.title || '新对话', loading: false, messageId: null };
+        await orchSwitch(orchSessions[0].session_id);
       } else {
-        const created = await api('/orchestrator/sessions', {method:'POST'});
-        orch = { id: created.session_id, title: created.title || '新对话', loading: false, messageId: null };
-        orchSessions = [{session_id: created.session_id, title: created.title || '新对话'}];
+        localStorage.removeItem('aws-orch-sid');
+        orchRenderHistory();
       }
-      orchRenderHistory();
     }
     renderSessList();
     renderQueue();
@@ -1347,7 +1345,7 @@ function orchUpdateSendState() {
     go.disabled = false;
     setSendBtnMode(go, 'stop');
   } else {
-    go.disabled = !orch.id;
+    go.disabled = false;
     setSendBtnMode(go, 'send');
   }
 }
@@ -1603,7 +1601,21 @@ function applyOrchEvent(turn, state, ev, body, isReplay = false) {
 /* ── 发送消息（队列 + 流式 + 可中断）── */
 async function orchSend() {
   const inp = document.querySelector('#orch-in'), text = inp.value.trim();
-  if (!text || !orch.id) return;
+  if (!text) return;
+  // 懒创建：若当前无活跃会话（如删光了所有旧会话），在用户真正发送第一条消息时再自动创建
+  if (!orch.id) {
+    try {
+      const created = await api('/orchestrator/sessions', {method:'POST'});
+      orch = { id: created.session_id, title: created.title || '新对话', loading: false, messageId: null };
+      localStorage.setItem('aws-orch-sid', created.session_id);
+      ORCH_CACHE[created.session_id] = [];
+      orchSessions = [{session_id: created.session_id, title: created.title || '新对话'}, ...orchSessions];
+      renderSessList();
+    } catch (e) {
+      toast('创建会话失败: ' + e.message, '操作失败');
+      return;
+    }
+  }
   const sid = orch.id;   // 发起时的会话：完成后只在仍停留该会话时才写缓存/消费队列
   // LLM 正在处理：消息进入待发队列（可编辑/删除），不立即发送
   if (orch.loading) {
@@ -1933,32 +1945,33 @@ chat: async () => {
       orch = { id: savedSid, title: s?.title || '新对话', loading: false, messageId: null };
     }
   }
-  // 当前会话已被删除（或列表为空）→ 自动新建
+  // 当前会话已被删除 → 切到列表首项；若列表为空则停留在空白欢迎页，发消息时再懒创建
   if (orch.id && !orchSessions.some(s => s.session_id === orch.id)) {
     orch = { id: null, title: '新对话', loading: false, messageId: null };
   }
-  if (!orch.id) {
-    if (orchSessions.length) {
-      const sid = orchSessions[0].session_id;
-      orch = { id: sid, title: orchSessions[0].title || '新对话', loading: false, messageId: null };
-    } else {
-      await orchNew();
-    }
+  if (!orch.id && orchSessions.length) {
+    const sid = orchSessions[0].session_id;
+    orch = { id: sid, title: orchSessions[0].title || '新对话', loading: false, messageId: null };
   }
-  if (orch.id) localStorage.setItem('aws-orch-sid', orch.id);
-  const curSid = orch.id;
-  // 先与后端权威历史对账，再拉最新 running 状态，保证切回时不会丢失刚完成或进行中的任务
-  try {
-    const d = await api(`/orchestrator/sessions/${curSid}`);
-    ORCH_CACHE[curSid] = d.history || [];
-  } catch (e) { if (!ORCH_CACHE[curSid]) ORCH_CACHE[curSid] = []; }
-  await orchLoadSessions();
-  if (orch.id !== curSid || !document.querySelector('#orch-body')) return;
-  orchRenderHistory();
-  // 切回智能对话页时：若当前会话有后台任务在跑，拉最新快照重建实时思考/子 Agent 过程并重连 SSE 续读
-  const runInfo = (window.__orchRunningList || []).find(x => x.session_id === curSid);
-  if (runInfo && runInfo.messages && runInfo.messages.length) {
-    orchResumeRunning(curSid, runInfo.messages[0]);
+  if (orch.id) {
+    localStorage.setItem('aws-orch-sid', orch.id);
+    const curSid = orch.id;
+    // 先与后端权威历史对账，再拉最新 running 状态，保证切回时不会丢失刚完成或进行中的任务
+    try {
+      const d = await api(`/orchestrator/sessions/${curSid}`);
+      ORCH_CACHE[curSid] = d.history || [];
+    } catch (e) { if (!ORCH_CACHE[curSid]) ORCH_CACHE[curSid] = []; }
+    await orchLoadSessions();
+    if (orch.id !== curSid || !document.querySelector('#orch-body')) return;
+    orchRenderHistory();
+    // 切回智能对话页时：若当前会话有后台任务在跑，拉最新快照重建实时思考/子 Agent 过程并重连 SSE 续读
+    const runInfo = (window.__orchRunningList || []).find(x => x.session_id === curSid);
+    if (runInfo && runInfo.messages && runInfo.messages.length) {
+      orchResumeRunning(curSid, runInfo.messages[0]);
+    }
+  } else {
+    localStorage.removeItem('aws-orch-sid');
+    orchRenderHistory();
   }
   renderQueue();
   renderSessList();
