@@ -227,7 +227,7 @@ def _execute_delegation(db, target: str, message: str, trace_id: str, on_event=N
         out = team_service.delegate_to_team(db, teams[target], message, trace_id,
                                             on_event=on_event)
         return {"reply": out["reply"], "kind": "team", "task_id": out["leader_task_id"],
-                "state": "completed", "files": out.get("files", [])}
+                "state": out.get("state", "completed"), "files": out.get("files", [])}
 
     # 子 Agent：A2A 内部任务
     task, created = a2a_service.get_or_create_task(
@@ -248,8 +248,14 @@ def _plan_delegation(db, user_text: str, history: list[dict], db_agents: list[Ag
     """
     from . import agent_store as _as
 
-    agents = list(db_agents)
     teams = _as.list_teams()
+    # 属于某个团队的 leader 和 members 对主 Agent 隐藏，主 Agent 统一通过团队入口委托给 Leader
+    team_internal = {
+        name for t in teams
+        for name in [t.get("leader", ""), *(t.get("members") or [])]
+        if name
+    }
+    agents = [a for a in db_agents if a.name not in team_internal]
     if not agents and not teams:
         return None
 

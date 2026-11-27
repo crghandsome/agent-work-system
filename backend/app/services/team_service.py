@@ -1,16 +1,19 @@
 """Agent 团队协调服务。
 
-设计（对应用户需求 2）：
+设计（分层 A2A 协作）：
 - 用户可自由组建 Agent 团队：leader（主理 Agent）+ members（成员）
 - 主 Agent 需要团队协作时，只与 leader 通信（一次 A2A 调用）
-- leader 作为主理者，内部协调 members：按团队定义顺序调用各成员，收集结果，
-  最终由 leader 汇总成一份结果返回给主 Agent
-- 主 Agent 从不直接联系 members —— 它们对主 Agent 不可见
+- leader 在 AgentLoop 中自动获知团队成员的能力与 Skill 清单，按需通过 a2a_delegate 派发给最合适的成员
+- 成员执行结果与交付文件回传给 leader，由 leader 综合整理后向主 Agent 交付最终结果
+- 主 Agent 从不直接联系 members —— 它们对主 Agent 透明
 """
 from __future__ import annotations
 
+import uuid
+
 from sqlalchemy.orm import Session
 
+from ..models import A2ATask
 from . import a2a_service
 from .agent_store import read_team
 from .audit_service import audit
@@ -31,56 +34,68 @@ def find_team_for_request(db: Session, text: str, explicit_team: str = "") -> di
 
 
 def delegate_to_team(db: Session, team: dict, user_text: str, trace_id: str, on_event=None) -> dict:
-    """主 Agent → 主理 Agent 单次 A2A 调用；主理内部协调成员并汇总。
+    """主 Agent → 团队主理 Agent 单次 A2A 通信；由 Leader 按成员能力自主派发并汇总交付。
 
-    on_event: 转发主理与各成员的实时思考事件（带 sub_agent 标识）。
+    on_event: 转发主理与被派发成员的实时思考事件（带各自 sub_agent 标识）。
     """
     leader = team["leader"]
     members = team.get("members") or []
-    all_files: list[dict] = []
 
-    # 1. 主 Agent 只向 leader 发起一个 A2A 任务
+    # 1. 主 Agent 只向团队 Leader 发起一个 A2A 任务（不盲目遍历所有成员）
     task, created = a2a_service.get_or_create_task(
-        db, idempotency_key=f"team:{team['name']}:{trace_id}", direction="internal",
-        agent_name=leader, trace_id=trace_id,
-        message=f"[团队主理任务] 团队「{team['name']}」成员：{', '.join(members)}。\n用户请求：{user_text}",
+        db,
+        idempotency_key=f"team:{team['name']}:{trace_id}:{uuid.uuid4().hex[:8]}",
+        direction="internal",
+        agent_name=leader,
+        trace_id=trace_id,
+        message=(
+            f"[主 Agent 派发任务 → 团队「{team['name']}」]\n"
+            "请作为团队主理 Agent，根据以下用户需求判断需要调用哪些团队成员（通过 a2a_delegate 派发），"
+            "收集成员执行结果并汇总整理后，向主 Agent 交付最终结论：\n\n"
+            f"{user_text}"
+        ),
     )
     if created and task.state == "submitted":
         task = a2a_service.run_internal_task(db, task, on_event=on_event)
-    if task.files:
-        all_files.extend(task.files)
 
-    # 2. 主理 Agent 协调成员：顺序调用每个 member（各自一次 A2A 任务），收集结果
-    member_results = []
-    for m in members:
-        mt, mc = a2a_service.get_or_create_task(
-            db, idempotency_key=f"team:{team['name']}:{trace_id}:member:{m}",
-            direction="internal", agent_name=m, trace_id=trace_id,
-            parent_task_id=task.id, message=user_text,
-        )
-        if mc and mt.state == "submitted":
-            mt = a2a_service.run_internal_task(db, mt, on_event=on_event)
-        if mt.files:
-            all_files.extend(mt.files)
-        member_results.append({"agent": m, "state": mt.state,
-                               "result": mt.result or mt.error or ""})
+    # 2. 收集 Leader 实际派发过的成员子任务（供审计与前端观测）
+    child_tasks = (
+        db.query(A2ATask)
+        .filter(A2ATask.parent_task_id == task.id)
+        .order_by(A2ATask.created_at.asc())
+        .all()
+    )
+    member_results = [
+        {"agent": ct.agent_name, "state": ct.state, "result": ct.result or ct.error or ""}
+        for ct in child_tasks
+    ]
+    all_files: list[dict] = list(task.files or [])
+    seen_urls = {f.get("download_url") for f in all_files}
+    for ct in child_tasks:
+        for f in (ct.files or []):
+            if f.get("download_url") not in seen_urls:
+                all_files.append(f)
+                seen_urls.add(f.get("download_url"))
 
-    # 3. 汇总：leader 结果 + 各成员结果（主 Agent 只拿到这一份）
-    parts = [f"团队「{team['name']}」由主理 Agent「{leader}」协调完成。"]
-    if task.result:
-        parts.append(f"主理结论：{task.result}")
-    if member_results:
-        parts.append("成员输出：")
-        for r in member_results:
-            parts.append(f"- {r['agent']}：{r['result'][:300]}")
-    reply = "\n".join(parts)
-    audit(db, "agent.team.delegate", target=f"team:{team['name']}",
-          detail={"leader": leader, "members": members, "task_id": task.id})
+    reply = task.result or task.error or f"团队「{team['name']}」主理 Agent 未返回内容。"
+    audit(
+        db, "agent.team.delegate", target=f"team:{team['name']}",
+        detail={
+            "leader": leader,
+            "configured_members": members,
+            "invoked_members": [r["agent"] for r in member_results],
+            "task_id": task.id,
+        },
+    )
     db.commit()
     return {
         "reply": reply,
+        "state": task.state,
+        "task_id": task.id,
         "delegations": [],
-        "trace_id": trace_id,
-        "team": team["name"], "leader": leader, "leader_task_id": task.id,
-        "member_results": member_results, "files": all_files,
+        "team": team["name"],
+        "leader": leader,
+        "leader_task_id": task.id,
+        "member_results": member_results,
+        "files": all_files,
     }

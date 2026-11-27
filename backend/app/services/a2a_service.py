@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import contextvars
 import uuid
 
 import httpx
@@ -21,6 +22,14 @@ from .audit_service import audit, record_usage
 
 MAX_DEPTH = 5
 SENSITIVE_KEY_PATTERNS = ("sk-", "Bearer ", "password", "token", "secret")
+
+# 当前正在执行的内部 A2A 上下文：供嵌套 a2a_delegate 工具自动继承
+# trace_id / parent_task_id / on_event，形成多级 A2A 调用树与实时思考透传。
+_ACTIVE_A2A_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar("active_a2a_ctx", default=None)
+
+
+def get_active_a2a_context() -> dict:
+    return _ACTIVE_A2A_CTX.get() or {}
 
 
 def new_trace_id() -> str:
@@ -143,11 +152,19 @@ def run_internal_task(db: Session, task: A2ATask, on_event=None) -> A2ATask:
         db.commit()
         return task
 
-    # 转发子 Agent 的实时事件（加 agent 标识，前端据此分区显示）
+    # 转发子 Agent 的实时事件（保留嵌套子成员自己的 sub_agent 标识）
     def sub_emit(ev: dict):
-        emit({**ev, "sub_agent": task.agent_name})
+        emit({"sub_agent": task.agent_name, **ev})
 
-    run = run_service.run_agent(db, agent, task.message, use_rag=True, on_event=sub_emit)
+    ctx_token = _ACTIVE_A2A_CTX.set({
+        "trace_id": task.trace_id,
+        "parent_task_id": task.id,
+        "on_event": on_event,
+    })
+    try:
+        run = run_service.run_agent(db, agent, task.message, use_rag=True, on_event=sub_emit)
+    finally:
+        _ACTIVE_A2A_CTX.reset(ctx_token)
     task.run_id = run.id
     task.files = run.files or []   # 交付文件随 A2A 任务透传给委托方
     if run.status == "succeeded":

@@ -643,9 +643,9 @@ def create_team(body: TeamIn, db: Session = Depends(get_db)):
             id=new_id("agent"), name=leader_name, version=1,
             description=f"团队「{body.name}」的主理 Agent，负责协调成员工作",
             system_prompt=(f"你是团队「{body.name}」的主理 Agent。团队描述：{body.description or '无'}。"
-                           "你接收主 Agent 的任务，分配给成员并汇总结果后回复。回答简洁自然。"),
+                           "你接收主 Agent 的任务，按成员能力通过 a2a_delegate 分配给合适成员并汇总结果后交付。回答简洁自然。"),
             skill_keys=[], plugin_keys={}, plugin_config={}, workflow={},
-            eval_set=[], is_orchestrator=False, sub_agents=[], status="published",
+            eval_set=[], is_orchestrator=False, sub_agents=list(body.members), status="published",
         )
         db.add(leader)
         db.flush()
@@ -653,6 +653,10 @@ def create_team(body: TeamIn, db: Session = Depends(get_db)):
         auto_created = True
         from ..services import asset_sync
         asset_sync.mark_synced("agents", db)
+    else:
+        leader.sub_agents = list(body.members)
+        db.flush()
+        save_agent_dir(leader)
 
     for m in body.members:
         if not db.query(Agent).filter(Agent.name == m).first():
@@ -684,21 +688,29 @@ def update_team(name: str, body: TeamIn, db: Session = Depends(get_db)):
     if not team:
         raise HTTPException(404, "团队不存在")
     leader_name = (body.leader or "").strip() or team.get("leader") or f"{name}-leader"
-    if not db.query(Agent).filter(Agent.name == leader_name).first():
+    leader_row = db.query(Agent).filter(Agent.name == leader_name).order_by(Agent.version.desc()).first()
+    if not leader_row:
         # 主理不存在则自动创建（与创建团队一致的规则）
         from ..models import new_id
         from ..services.agent_store import save_agent_dir
 
-        leader = Agent(
+        leader_row = Agent(
             id=new_id("agent"), name=leader_name, version=1,
             description=f"团队「{name}」的主理 Agent",
             system_prompt=(f"你是团队「{name}」的主理 Agent，负责协调成员并汇总结果。"
                            f"团队描述：{body.description or '无'}。回答简洁自然。"),
+            sub_agents=list(body.members),
             status="published",
         )
-        db.add(leader)
+        db.add(leader_row)
         db.flush()
-        save_agent_dir(leader)
+        save_agent_dir(leader_row)
+    else:
+        from ..services.agent_store import save_agent_dir
+
+        leader_row.sub_agents = list(body.members)
+        db.flush()
+        save_agent_dir(leader_row)
     for m in body.members:
         if not db.query(Agent).filter(Agent.name == m).first():
             raise HTTPException(422, f"成员 Agent '{m}' 不存在")

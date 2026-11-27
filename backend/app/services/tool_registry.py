@@ -160,16 +160,65 @@ def _skill_script(db, agent, skill_name: str, script: str, args: str = "", run_k
 
 
 def _a2a_delegate(db, agent, agent_name: str, message: str) -> str:
-    """委托其他 Agent（A2A 内部任务）。"""
+    """委托其他 Agent（A2A 内部任务），自动继承当前 trace_id / parent_task_id / 实时事件流并透传交付文件。"""
+    import uuid
     from . import a2a_service
 
+    ctx = a2a_service.get_active_a2a_context()
+    trace_id = ctx.get("trace_id") or a2a_service.new_trace_id()
+    parent_task_id = ctx.get("parent_task_id") or ""
+    on_event = ctx.get("on_event")
+
+    # 避免自委托死循环
+    if agent and agent.name == agent_name:
+        return f"[failed] 不能将任务委托给自己（{agent_name}），请直接处理或委托给其他成员 Agent。"
+
     task, created = a2a_service.get_or_create_task(
-        db, idempotency_key=f"tool:{agent.id if agent else 'x'}:{agent_name}:{hash(message)}",
-        direction="internal", agent_name=agent_name, message=message,
+        db,
+        idempotency_key=f"tool:{agent.id if agent else 'x'}:{agent_name}:{uuid.uuid4().hex[:10]}",
+        direction="internal",
+        agent_name=agent_name,
+        trace_id=trace_id,
+        parent_task_id=parent_task_id,
+        message=message,
     )
     if created and task.state == "submitted":
-        task = a2a_service.run_internal_task(db, task)
-    return f"[{task.state}] {task.result or task.error or ''}"
+        task = a2a_service.run_internal_task(db, task, on_event=on_event)
+    out = f"[{task.state}] {task.result or task.error or ''}"
+    if task.files:
+        out += "\n" + "\n".join(
+            f"[交付文件] {f['name']}|{f['download_url']}|{f.get('size', 0)}"
+            for f in task.files
+        )
+    return out
+
+
+def _list_agents(db, agent) -> str:
+    """列出当前平台已发布的 Agent 与团队配置（供协调/主理 Agent 动态查询成员能力）。"""
+    from ..models import Agent
+    from . import agent_store
+
+    rows = (
+        db.query(Agent)
+        .filter(Agent.status == "published")
+        .order_by(Agent.name.asc(), Agent.version.desc())
+        .all()
+    )
+    seen: set[str] = set()
+    lines = ["【已发布 Agent 列表】"]
+    for a in rows:
+        if a.name in seen:
+            continue
+        seen.add(a.name)
+        skills = ", ".join(a.skill_keys or []) or "无"
+        lines.append(f"- {a.name}: {a.description or '无描述'}（Skills: {skills}）")
+    teams = agent_store.list_teams()
+    if teams:
+        lines.append("\n【已组建团队】")
+        for t in teams:
+            members = ", ".join(t.get("members") or []) or "无"
+            lines.append(f"- {t['name']}（主理: {t.get('leader', '')}，成员: {members}）: {t.get('description', '')}")
+    return "\n".join(lines)
 
 
 def _plugin_action(db, agent, plugin_key: str, action: str = "info") -> str:
@@ -224,6 +273,11 @@ def init_builtin_tools() -> None:
             "message": {"type": "string", "description": "任务内容"}},
          "required": ["agent_name", "message"]},
         _a2a_delegate,
+    )
+    register_tool(
+        "list_agents", "查询当前平台所有已发布的 Agent 及团队成员能力清单（只读）",
+        {"type": "object", "properties": {}},
+        _list_agents,
     )
     register_tool(
         "plugin_action", "查询已安装插件的能力与配置",

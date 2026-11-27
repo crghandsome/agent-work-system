@@ -154,6 +154,63 @@ def _prepare_plugin_context(db, agent, goal: str) -> tuple[str, list[dict], obje
     return ("\n\n".join(parts) if parts else ""), traces, ctx
 
 
+def _load_team_member_context(db: Session, agent) -> str:
+    """若当前 Agent 是某个团队的 Leader（或配置了 sub_agents），自动注入成员能力清单与派发 SOP。
+
+    这样无论是在「智能对话」经团队入口触发，还是在「Playground」直接与主理 Agent 对话，
+    Leader 都能清楚知道手下每个成员 Agent 的名称、职责与挂载 Skill，并通过 a2a_delegate 按需派发。
+    """
+    from ..models import Agent as AgentModel, Skill as SkillModel
+    from . import agent_store
+
+    managed_teams = [t for t in agent_store.list_teams() if t.get("leader") == agent.name]
+    member_names: list[str] = []
+    for t in managed_teams:
+        for m in (t.get("members") or []):
+            if m and m != agent.name and m not in member_names:
+                member_names.append(m)
+    for m in (getattr(agent, "sub_agents", None) or []):
+        if m and m != agent.name and m not in member_names:
+            member_names.append(m)
+    if not member_names:
+        return ""
+
+    # 查询成员 Agent 的最新版本详情与 Skill 描述
+    member_lines: list[str] = []
+    for mname in member_names:
+        row = (
+            db.query(AgentModel)
+            .filter(AgentModel.name == mname, AgentModel.status == "published")
+            .order_by(AgentModel.version.desc())
+            .first()
+        )
+        if not row:
+            continue
+        skill_notes = []
+        for sk in (row.skill_keys or []):
+            srow = db.query(SkillModel).filter(SkillModel.name == sk, SkillModel.status == "published").first()
+            skill_notes.append(f"{sk}（{srow.description[:60]}）" if srow and srow.description else sk)
+        sk_text = "；".join(skill_notes) if skill_notes else "无"
+        member_lines.append(
+            f"- 成员名称（a2a_delegate 的 agent_name 参数）：`{row.name}`\n"
+            f"  职责：{row.description or '无'}\n"
+            f"  挂载 Skill：{sk_text}"
+        )
+    if not member_lines:
+        return ""
+
+    team_header = "、".join(f"「{t['name']}」" for t in managed_teams) if managed_teams else "专属协作团队"
+    return (
+        f"### 你管理的团队（{team_header}）与可派发成员 Agent\n"
+        + "\n".join(member_lines)
+        + "\n\n【主理 Agent 调度规则】\n"
+        "1. 收到任务后，先判断当前需求属于哪个环节，选择最匹配的 1 个或多个成员，调用工具 `a2a_delegate(agent_name=\"成员名称\", message=\"清晰具体的子任务描述与上下文\")` 实际派发。\n"
+        "2. 按需派发：只调用当前阶段真正需要的成员，不要盲目调用无关成员；若任务涉及前后衔接（例如先立项再排期），可按顺序分步调用并把前一步结果传给下一步。\n"
+        "3. 等成员返回真实执行结果后，由你统一汇总、提炼关键结论与交付物，清晰交付给调用方（主 Agent 或用户）。\n"
+        "4. 如需了解平台其他已发布 Agent，也可随时调用 `list_agents` 工具查询。"
+    )
+
+
 def run_agent_loop(
     db: Session, agent, goal: str, *, max_steps: int = 8, on_event=None,
     history: list[dict] | None = None, model_override: str = "",
@@ -189,6 +246,10 @@ def run_agent_loop(
     skill_context = _load_skill_context(db, agent)
     if skill_context:
         identity += "\n\n" + skill_context
+    # 团队主理上下文：自动注入手下成员 Agent 的名称、职责与 Skill，支持自主 a2a_delegate 派发
+    team_context = _load_team_member_context(db, agent)
+    if team_context:
+        identity += "\n\n" + team_context
     # 插件基础能力上下文（持久化记忆/意图路由/压缩/策略注入）——与自主工具调用叠加，不冲突
     plugin_context, plugin_traces, plugin_ctx = _prepare_plugin_context(db, agent, goal)
     if plugin_context:
