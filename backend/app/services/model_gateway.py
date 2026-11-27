@@ -5,10 +5,13 @@
 """
 from __future__ import annotations
 
+import time
+import httpx
+
 from ..config import get_settings
 from .audit_service import record_usage
 
-# 平台模型目录：id → 形态（网关为 OpenAI 兼容；fallback 链按序尝试，全部失败才降级）
+# 平台模型目录：id → 形态（fallback 链兜底用）
 MODEL_CATALOG: dict[str, str] = {
     "MiniMax-M3.1-Flash": "openai",
     "MiniMax-M3": "openai",
@@ -18,6 +21,95 @@ MODEL_CATALOG: dict[str, str] = {
     "qwen3.8-flash": "qwen",
 }
 
+# 动态拉取缓存（5 分钟 TTL）：保存两个网关返回的全部模型及其归属 provider（"primary" | "qwen"）
+_MODELS_CACHE_TTL = 300.0
+_models_cache_at: float = 0.0
+_models_cache_list: list[dict] = []
+_model_provider_map: dict[str, str] = {}
+
+
+def _fetch_endpoint_models(base_url: str, api_key: str) -> list[str]:
+    if not base_url or not api_key:
+        return []
+    try:
+        r = httpx.get(
+            f"{base_url.rstrip('/')}/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=10,
+        )
+        r.raise_for_status()
+        data = r.json()
+        items = data.get("data", data) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return []
+        ids = []
+        for x in items:
+            mid = x.get("id") if isinstance(x, dict) else (x if isinstance(x, str) else "")
+            if mid and mid not in ids:
+                ids.append(mid)
+        return ids
+    except Exception:
+        return []
+
+
+def _refresh_models_cache(force: bool = False) -> list[dict]:
+    global _models_cache_at, _models_cache_list, _model_provider_map
+    now = time.monotonic()
+    if not force and _models_cache_list and (now - _models_cache_at) < _MODELS_CACHE_TTL:
+        return _models_cache_list
+
+    s = get_settings()
+    primary_ids = _fetch_endpoint_models(s.anthropic_base_url, s.anthropic_auth_token)
+    qwen_ids = _fetch_endpoint_models(s.qwen_base_url, s.qwen_api_key)
+
+    # 兜底：若某网关拉取 /models 失败，保留已配置的默认模型
+    if not primary_ids and s.anthropic_base_url and s.anthropic_auth_token:
+        primary_ids = [s.anthropic_model]
+    if not qwen_ids and s.qwen_base_url and s.qwen_api_key:
+        qwen_ids = [s.qwen_model, "qwen3.8-flash"]
+
+    prov_map: dict[str, str] = {}
+    entries: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(mid: str, provider_key: str, tag: str, *, is_default: bool = False):
+        if not mid or mid in seen:
+            return
+        seen.add(mid)
+        prov_map[mid] = provider_key
+        prov_map[mid.lower()] = provider_key
+        entries.append({
+            "id": mid,
+            "label": mid,
+            "provider": tag,
+            "thinking": mid.lower().startswith("qwen") or mid.startswith("MiniMax"),
+            "default": is_default,
+        })
+
+    # 置顶常用推荐模型
+    if s.anthropic_base_url and s.anthropic_auth_token and s.anthropic_model:
+        _add(s.anthropic_model, "primary", "MiniMax", is_default=True)
+    if s.qwen_base_url and s.qwen_api_key:
+        for pinned in (s.qwen_model, "qwen3.8-flash"):
+            if pinned and (pinned in qwen_ids or not qwen_ids):
+                _add(pinned, "qwen", "百炼", is_default=(not entries))
+
+    # 追加主网关其余模型
+    for mid in sorted(primary_ids, key=str.lower):
+        _add(mid, "primary", "MiniMax")
+
+    # 追加百炼网关其余模型
+    for mid in sorted(qwen_ids, key=str.lower):
+        _add(mid, "qwen", "百炼")
+
+    if not entries:
+        _add(s.anthropic_model, "primary", "Default", is_default=True)
+
+    _model_provider_map = prov_map
+    _models_cache_list = entries
+    _models_cache_at = now
+    return entries
+
 
 def resolve_model_endpoint(model: str = "") -> tuple[str, str, str, dict | None, int | None]:
     """根据模型 ID 解析对应的 (base_url, api_key, resolved_model, extra_body, max_tokens)。
@@ -26,16 +118,30 @@ def resolve_model_endpoint(model: str = "") -> tuple[str, str, str, dict | None,
     """
     s = get_settings()
     target = (model or "").strip() or s.anthropic_model
-    is_qwen = (
-        (s.qwen_model and target.lower() == s.qwen_model.lower())
-        or target.lower().startswith("qwen")
+    if not _model_provider_map and (s.qwen_base_url or s.anthropic_base_url):
+        _refresh_models_cache()
+
+    prov = _model_provider_map.get(target) or _model_provider_map.get(target.lower())
+    is_qwen_host = (
+        prov == "qwen"
+        or (prov is None and (
+            (s.qwen_model and target.lower() == s.qwen_model.lower())
+            or target.lower().startswith("qwen")
+        ))
     )
-    if is_qwen and s.qwen_base_url and s.qwen_api_key:
+    if is_qwen_host and s.qwen_base_url and s.qwen_api_key:
+        # 仅 Qwen 文本推理模型开启 enable_thinking，避免百炼上的其他模型或非对话模型拒收该参数
+        low = target.lower()
+        resolved = low if low.startswith("qwen") else target
+        enable_think = (
+            low.startswith("qwen")
+            and not any(k in low for k in ("image", "audio", "embedding", "rerank", "mt-", "omni", "realtime"))
+        )
         return (
             s.qwen_base_url,
             s.qwen_api_key,
-            target.lower(),
-            {"enable_thinking": True},
+            resolved,
+            {"enable_thinking": True} if enable_think else None,
             0,
         )
     return (
@@ -47,43 +153,9 @@ def resolve_model_endpoint(model: str = "") -> tuple[str, str, str, dict | None,
     )
 
 
-def list_available_models() -> list[dict]:
-    """返回前端可选的模型列表（仅包含已配置密钥的 Provider）。"""
-    s = get_settings()
-    models: list[dict] = []
-    if s.anthropic_base_url and s.anthropic_auth_token:
-        models.append({
-            "id": s.anthropic_model,
-            "label": s.anthropic_model,
-            "provider": "MiniMax",
-            "thinking": True,
-            "default": True,
-        })
-    if s.qwen_base_url and s.qwen_api_key:
-        models.append({
-            "id": s.qwen_model,
-            "label": f"{s.qwen_model} · 深度思考",
-            "provider": "Qwen",
-            "thinking": True,
-            "default": not models,
-        })
-        if s.qwen_model.lower() != "qwen3.8-flash":
-            models.append({
-                "id": "qwen3.8-flash",
-                "label": "Qwen3.8-Flash · 极速思考",
-                "provider": "Qwen",
-                "thinking": True,
-                "default": False,
-            })
-    if not models:
-        models.append({
-            "id": s.anthropic_model,
-            "label": s.anthropic_model,
-            "provider": "Default",
-            "thinking": False,
-            "default": True,
-        })
-    return models
+def list_available_models(force_refresh: bool = False) -> list[dict]:
+    """返回两个已配置网关的全部可用模型列表（带缓存）。"""
+    return _refresh_models_cache(force=force_refresh)
 
 
 class ModelGateway:

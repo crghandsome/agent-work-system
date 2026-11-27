@@ -713,7 +713,7 @@ th { color:var(--dim); font-weight:600; font-size:11.5px; letter-spacing:.04em; 
 .ui-sel.pill .ui-sel-ic svg { width:13px; height:13px; }
 .ui-sel.pill .ui-sel-val { flex:0 1 auto; max-width:210px; font-weight:500; }
 .ui-sel.pill .ui-sel-chev { width:13px; height:13px; opacity:.75; }
-.ui-sel.drop-up .ui-sel-pop { top:auto; bottom:calc(100% + 8px); left:0; right:auto; min-width:248px; transform-origin:bottom left; }
+.ui-sel.drop-up .ui-sel-pop { top:auto; bottom:calc(100% + 8px); left:0; right:auto; min-width:296px; max-width:360px; transform-origin:bottom left; }
 
 /* ── 待发消息队列 ── */
 .send-queue { flex-shrink:0; padding:6px 4px 0; width:100%; max-width:860px; margin:0 auto; }
@@ -1894,7 +1894,13 @@ async function mountModelSwitcher(selEl, scope, { allowDefault = false } = {}) {
   }
   selEl.innerHTML = opts.join('') || '<option value="">默认模型</option>';
   selEl.addEventListener('change', () => setSelectedModel(scope, selEl.value));
-  enhanceSelect(selEl, { icon: MODEL_ICON_SVG, searchable: false, pill: true, dropUp: true });
+  enhanceSelect(selEl, {
+    icon: MODEL_ICON_SVG,
+    searchable: true,
+    searchPlaceholder: `搜索模型（共 ${models.length} 个）…`,
+    pill: true,
+    dropUp: true,
+  });
 }
 
 const views = {
