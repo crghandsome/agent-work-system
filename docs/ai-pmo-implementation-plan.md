@@ -84,11 +84,11 @@
 - [x] 落地 `skills/execution-planning/`：读取已 `APPROVED` 项目 → 询问管理者人员当前忙闲与请假情况 → 按 `difficulty_grade` 匹配对应层级员工 → 强制锁定每条子任务的 `dod_criteria` 与 `deadline` → 批量落库 `pmo_tasks`（含员工 `ack` 确认跃迁）
 - [x] 在控制台组装 **子 Agent 1（`pmo-planner`）**（挂载 `requirement-feasibility` + `execution-planning` + `memory_simple` + `pii_guard`），完成阶段 1+2 全链路 MySQL 状态机 E2E 验证
 
-### 阶段 3：内环质检 + 巡检熔断 + 知识库归档（预计 1～2 次迭代）
-- [ ] 落地 `skills/deliverable-audit/`（支持读取本地上传文件/知识库文档/链接，按 DoD 逐条打分，Fail 自动打回，Pass 输出 3 句话摘要）
-- [ ] 落地 `skills/progress-tracking/` 与 `skills/deadline-circuit-breaker/`（`remind_count` 防死锁、沉默预警、超时熔断升级与转派/兜底/终止）
-- [ ] 落地 `skills/project-closure/`（验收通过自动调用本平台 RAG 接口归档至 Qdrant，并更新 `pmo_members` 绩效画像）
-- [ ] 组装 **子 Agent 2（`pmo-tracker`）**、**子 Agent 3（`pmo-auditor`）**，合并为 **「AI PMO 团队」**，在 Web 控制台跑通全流程端到端双闭环
+### 阶段 3：内环质检 + 巡检熔断 + 知识库归档 + AI PMO 团队（✅ 已完成）
+- [x] 落地 `skills/deliverable-audit/`（支持读取本地文件/URL/对话内联正文，按 DoD 逐条打分，任一 Fail 硬打回 `IN_PROGRESS` 并计返工，全 Pass 推进 `ADMIN_REVIEW` 输出 3 句话摘要）
+- [x] 落地 `skills/progress-tracking/` 与 `skills/deadline-circuit-breaker/`（`remind_count >= 2` 防骚扰硬拦截、卡点转 `BLOCKED`、超时熔断升级 `ESCALATED` 与转派/AI兜底/终止三选一止损）
+- [x] 落地 `skills/project-closure/`（终审驳回意见自动追加进 DoD；验收通过自动调用本平台 `/rag/documents` 归档至 Qdrant、释放负载更新准时率、全部子任务闭环后项目自动 `CLOSED`）
+- [x] 组装 **子 Agent 2（`pmo-tracker`）**、**子 Agent 3（`pmo-auditor`）**，与 `pmo-planner` 合并为 **「`ai-pmo-team`」**，并通过 `backend/tests/e2e_pmo_full_loop.py` 六大 Skill 全链路 MySQL + RAG 实测验证
 
 ### 阶段 4：无人值守自动化（定时心跳 + 飞书/钉钉接入）（预计 1 次迭代）
 - [ ] **后端定时调度器（Cron Heartbeat）**：在 FastAPI `lifespan` 启动轻量定时调度器（如 `APScheduler` 或守护线程），支持配置每 30 分钟自动执行巡检/熔断检查，并在 Web 控制台新增「定时任务」管理入口
