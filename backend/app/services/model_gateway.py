@@ -5,11 +5,20 @@
 """
 from __future__ import annotations
 
+import re
 import time
 import httpx
 
 from ..config import get_settings
 from .audit_service import record_usage
+
+_QWEN_37_TO_40_RE = re.compile(r"^qwen(?:3\.[7-9]|4(?:\.0)?)(?:-|$)", re.I)
+_NON_CHAT_KW = ("embedding", "rerank", "realtime", "livetranslate", "image", "audio")
+
+
+def _is_qwen_37_to_40_chat(mid: str) -> bool:
+    low = (mid or "").strip().lower()
+    return bool(_QWEN_37_TO_40_RE.match(low)) and not any(k in low for k in _NON_CHAT_KW)
 
 # 平台模型目录：id → 形态（fallback 链兜底用）
 MODEL_CATALOG: dict[str, str] = {
@@ -65,6 +74,8 @@ def _refresh_models_cache(force: bool = False) -> list[dict]:
     # 兜底：若某网关拉取 /models 失败，保留已配置的默认模型
     if not primary_ids and s.anthropic_base_url and s.anthropic_auth_token:
         primary_ids = [s.anthropic_model]
+    # 百炼网关仅保留千问 3.7 ~ 4.0 对话模型（过滤 embedding/rerank/realtime 及其他厂商模型）
+    qwen_ids = [m for m in qwen_ids if _is_qwen_37_to_40_chat(m)]
     if not qwen_ids and s.qwen_base_url and s.qwen_api_key:
         qwen_ids = [s.qwen_model, "qwen3.8-flash"]
 
