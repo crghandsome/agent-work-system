@@ -125,8 +125,13 @@ def _skill_script(db, agent, skill_name: str, script: str, args: str = "", run_k
                 tokens.insert(i + 1, val)
         else:
             tokens.extend([flag, val])
-    _force("--out", f"{skill_name}_result.docx")
-    _force("--json", f"{skill_name}_data.json")
+    # 仅在目标脚本实际声明了 --out / --json 参数时才自动重定向到隔离交付目录，
+    # 避免对不接受这两个参数的通用 Skill 脚本（如 PMO 状态机脚本）造成 argparse 报错。
+    script_src = target.read_text(encoding="utf-8", errors="ignore")
+    if '"--out"' in script_src or "'--out'" in script_src:
+        _force("--out", f"{skill_name}_result.docx")
+    if '"--json"' in script_src or "'--json'" in script_src:
+        _force("--json", f"{skill_name}_data.json")
 
     env = {**os.environ}
     env.setdefault("QXB_CACHE_BACKEND", "mysql")

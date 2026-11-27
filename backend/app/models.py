@@ -296,3 +296,64 @@ class QxbCache(Base):
     cache_key: Mapped[str] = mapped_column(String(128), primary_key=True)
     payload: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT, "mysql"), default="{}")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PmoProject(Base):
+    """AI PMO 项目主表：需求拆解、可行性评估与立项审批状态机。"""
+
+    __tablename__ = "pmo_projects"
+
+    project_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    title: Mapped[str] = mapped_column(String(200))
+    manager_id: Mapped[str] = mapped_column(String(64), default="manager")
+    # 状态机: PROPOSED | PENDING_DECISION | APPROVED | PLANNING | IN_PROGRESS | CLOSED | DROPPED
+    status: Mapped[str] = mapped_column(String(32), default="PENDING_DECISION", index=True)
+    feasibility_level: Mapped[str] = mapped_column(String(16), default="MEDIUM")  # HIGH|MEDIUM|LOW
+    difficulty_grade: Mapped[str] = mapped_column(String(8), default="B")  # S|A|B|C
+    estimated_days_min: Mapped[int] = mapped_column(Integer, default=1)
+    estimated_days_max: Mapped[int] = mapped_column(Integer, default=3)
+    executive_summary: Mapped[str] = mapped_column(Text, default="")
+    modules_json: Mapped[list] = mapped_column(JSON, default=list)
+    core_risks_json: Mapped[list] = mapped_column(JSON, default=list)
+    decision_card_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PmoTask(Base):
+    """AI PMO 任务闭环主表：子任务派发、进度巡检、产物初审与超时熔断唯一数据源。"""
+
+    __tablename__ = "pmo_tasks"
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    assigner_id: Mapped[str] = mapped_column(String(64), default="manager")
+    assignee_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    # DRAFT|ASSIGNED|IN_PROGRESS|BLOCKED|AI_AUDITING|ADMIN_REVIEW|ESCALATED|CLOSED|ABORTED
+    status: Mapped[str] = mapped_column(String(32), default="DRAFT", index=True)
+    difficulty_grade: Mapped[str] = mapped_column(String(8), default="B")
+    dod_criteria: Mapped[list] = mapped_column(JSON, default=list)
+    deliverable_type: Mapped[str] = mapped_column(String(64), default="")
+    deliverable_url: Mapped[str] = mapped_column(String(512), default="")
+    deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    remind_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_active_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PmoAuditLog(Base):
+    """AI PMO 状态跃迁与绩效留痕日志（客观审计唯一记录）。"""
+
+    __tablename__ = "pmo_audit_logs"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    entity_type: Mapped[str] = mapped_column(String(24), index=True)  # project | task
+    entity_id: Mapped[str] = mapped_column(String(64), index=True)
+    action: Mapped[str] = mapped_column(String(64))
+    from_status: Mapped[str] = mapped_column(String(32), default="")
+    to_status: Mapped[str] = mapped_column(String(32), default="")
+    actor: Mapped[str] = mapped_column(String(64), default="ai-pmo")
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
