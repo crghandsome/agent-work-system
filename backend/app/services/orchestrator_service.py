@@ -241,7 +241,7 @@ def _execute_delegation(db, target: str, message: str, trace_id: str, on_event=N
             "files": task.files or []}
 
 
-def _plan_delegation(db, user_text: str, history: list[dict], db_agents: list[Agent]) -> dict | None:
+def _plan_delegation(db, user_text: str, history: list[dict], db_agents: list[Agent], model: str = "") -> dict | None:
     """让主 Agent 的 LLM 自主决策是否委托子 Agent/团队，以及委托给谁。
 
     这是决策层（替代写死的意图判断）；执行层仍统一走 A2A task。
@@ -249,6 +249,7 @@ def _plan_delegation(db, user_text: str, history: list[dict], db_agents: list[Ag
     from . import agent_store as _as
 
     teams = _as.list_teams()
+    agent_by_name = {a.name: a for a in db_agents}
     # 属于某个团队的 leader 和 members 对主 Agent 隐藏，主 Agent 统一通过团队入口委托给 Leader
     team_internal = {
         name for t in teams
@@ -260,18 +261,27 @@ def _plan_delegation(db, user_text: str, history: list[dict], db_agents: list[Ag
         return None
 
     cand_lines = "\n".join(
-        f"- {a.name}：{(a.description or a.system_prompt or '')[:80]}" for a in agents
+        f"- {a.name}：{(a.description or a.system_prompt or '')[:120]}" for a in agents
     ) or "（无）"
-    team_lines = "\n".join(
-        f"- {t['name']}（主理 {t.get('leader','')}）：{(t.get('description') or '')[:80]}"
-        for t in teams
-    ) or "（无）"
+
+    team_line_list = []
+    for t in teams:
+        tdesc = (t.get("description") or "")[:240]
+        member_caps = []
+        for mname in (t.get("members") or []):
+            ma = agent_by_name.get(mname)
+            if ma and ma.description:
+                member_caps.append(ma.description[:90])
+        cap_suffix = f"｜涵盖能力：{'；'.join(member_caps)}" if member_caps else ""
+        team_line_list.append(f"- {t['name']}（主理 {t.get('leader','')}）：{tdesc}{cap_suffix}")
+    team_lines = "\n".join(team_line_list) or "（无）"
+
     system = (DELEGATE_PLAN_SYSTEM.replace("{candidates}", cand_lines)
               .replace("{teams}", team_lines))
     msgs = [*(m for m in _hist(history) if m.get("role") in ("user", "assistant")),
             {"role": "user", "content": user_text}]
     try:
-        raw, _, _ = ModelGateway(db).complete(system, msgs)
+        raw, _, _ = ModelGateway(db).complete(system, msgs, model=model)
         if "[mock-llm]" in raw:
             return None
         start, end = raw.find("{"), raw.rfind("}")
@@ -311,6 +321,7 @@ def _plan_tool_step(
     history: list[dict],
     mcp_servers: list,
     observations: list[dict],
+    model: str = "",
 ) -> dict | None:
     """让 LLM 决定是否需要调用工具（内置工具 + MCP 工具）。
 
@@ -372,7 +383,7 @@ def _plan_tool_step(
         msgs.append({"role": "user", "content": "如果以上结果已足够回答最初的问题请返回 use_tool=false，否则继续选择下一个工具。"})
 
     try:
-        raw, _, _ = ModelGateway(db).complete(system, msgs)
+        raw, _, _ = ModelGateway(db).complete(system, msgs, model=model)
         if "[mock-llm]" in raw:
             return None
         start, end = raw.find("{"), raw.rfind("}")
@@ -449,7 +460,7 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
     # ── 通用委托决策：主 Agent 的 LLM 自行判断是否需要委托子 Agent/团队
     #    替代写死的意图判断；执行层统一走 A2A（_execute_delegation）──
     db_agents = _published_agents(db)
-    plan = _plan_delegation(db, user_text, session.history, db_agents)
+    plan = _plan_delegation(db, user_text, session.history, db_agents, model=model)
     if plan:
         target = plan["target"]
         yield sse({"type": "status", "stage": "delegating", "agent": target})
@@ -558,7 +569,7 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
         if canceled():
             yield sse({"type": "canceled", "message_id": message_id, "partial": ""})
             return
-        plan = _plan_tool_step(db, user_text, session.history, mcp_servers, tool_observations)
+        plan = _plan_tool_step(db, user_text, session.history, mcp_servers, tool_observations, model=model)
         if not plan:
             break
         action, action_args = plan["action"], plan["action_args"]
@@ -682,7 +693,7 @@ def chat(db: Session, session: OrchestratorSession, user_text: str, model: str =
     session.trace_id = trace_id
 
     # 通用委托决策：主 Agent 的 LLM 自主判断委托哪个子 Agent/团队（统一走 A2A）
-    plan = _plan_delegation(db, user_text, session.history, _published_agents(db))
+    plan = _plan_delegation(db, user_text, session.history, _published_agents(db), model=model)
     if plan:
         try:
             out = _execute_delegation(db, plan["target"], plan["message"], trace_id)
@@ -773,7 +784,7 @@ def chat(db: Session, session: OrchestratorSession, user_text: str, model: str =
         tool_observations: list[dict] = []
         chat_files: list[dict] = []
         for _step in range(4):
-            plan = _plan_tool_step(db, user_text, session.history, mcp_servers, tool_observations)
+            plan = _plan_tool_step(db, user_text, session.history, mcp_servers, tool_observations, model=model)
             if not plan:
                 break
             obs = tool_registry.invoke(db, None, plan["action"], plan["action_args"])
