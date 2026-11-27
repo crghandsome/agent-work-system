@@ -666,21 +666,27 @@ th { color:var(--dim); font-weight:600; font-size:11.5px; letter-spacing:.04em; 
 .cursor { display:inline-block; width:7px; height:15px; background:var(--acc); vertical-align:-2px; margin-left:3px; animation:blink 1s steps(1) infinite; border-radius:2px; }
 @keyframes blink { 50% { opacity:0; } }
 
-/* 底部输入区：居中悬浮 */
+/* 底部输入区：居中悬浮（参考 Antigravity 对话框：上方输入 + 底部工具栏左模型右发送） */
 .composer-wrap { flex-shrink:0; padding:10px 0 12px; width:100%; max-width:860px; margin:0 auto; }
+.pg-composer-wrap { flex-shrink:0; padding:10px 16px 14px; border-top:1px solid var(--line); background:var(--panel); }
+.pg-composer-wrap .composer { background:var(--panel2); box-shadow:none; }
+.pg-composer-wrap .composer:focus-within { background:var(--panel); }
 .composer {
-  background:var(--panel); border:1px solid var(--line-strong); border-radius:18px;
-  padding:10px 12px 10px 16px; display:flex; gap:10px; align-items:flex-end;
+  background:var(--panel); border:1px solid var(--line-strong); border-radius:16px;
+  padding:11px 12px 9px 15px; display:flex; flex-direction:column; gap:8px;
   box-shadow:var(--shadow), inset 0 1px 0 var(--highlight);
-  transition:border-color .18s var(--ease-out), box-shadow .18s var(--ease-out);
+  transition:border-color .18s var(--ease-out), box-shadow .18s var(--ease-out), background .18s var(--ease-out);
 }
 .composer:focus-within { border-color:var(--acc); box-shadow:0 0 0 3px var(--acc-soft), var(--shadow-lg); }
-.composer textarea { flex:1; background:none; border:none; box-shadow:none; color:var(--fg); resize:none; min-height:24px; max-height:160px; padding:4px 2px; font-size:14.5px; outline:none; font-family:inherit; }
+.composer textarea { width:100%; background:none; border:none; box-shadow:none; color:var(--fg); resize:none; min-height:26px; max-height:160px; padding:2px 2px; font-size:14.5px; line-height:1.55; outline:none; font-family:inherit; }
 .composer textarea:focus { box-shadow:none; }
+.composer-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; padding-top:2px; }
+.composer-tools { display:flex; align-items:center; gap:6px; min-width:0; }
+.composer-acts { display:flex; align-items:center; gap:8px; flex-shrink:0; }
 .composer .send {
-  height:36px; border-radius:11px; border:none;
+  height:32px; border-radius:10px; border:none; padding:0 13px;
   background:linear-gradient(135deg,var(--acc),var(--acc2)); color:#fff;
-  cursor:pointer; font-size:13px; font-weight:500;
+  cursor:pointer; font-size:12.5px; font-weight:500;
   display:flex; align-items:center; justify-content:center; gap:5px; flex-shrink:0;
   box-shadow:0 2px 10px var(--acc-glow), inset 0 1px 0 rgba(255,255,255,0.22);
   transition:all .18s var(--ease-out);
@@ -690,16 +696,23 @@ th { color:var(--dim); font-weight:600; font-size:11.5px; letter-spacing:.04em; 
 .composer .send:disabled { opacity:.35; cursor:not-allowed; box-shadow:none; }
 .composer .send.stop { background:var(--bad); box-shadow:0 2px 10px rgba(244,63,94,0.3); }
 .chat-foot { text-align:center; font-size:11px; color:var(--dim); padding:7px 0 0; }
-.chat-foot-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 2px 0; flex-wrap:wrap; }
-.chat-foot-bar .chat-foot-hint { font-size:11px; color:var(--dim); }
-.model-sel-wrap { width:218px; flex-shrink:0; }
-.pg-head-controls { display:flex; align-items:center; gap:8px; flex-shrink:0; }
-.pg-model-wrap { width:196px; flex-shrink:0; }
-.ui-sel.compact .ui-sel-btn { padding:5px 9px 5px 8px; border-radius:9px; font-size:12px; min-height:30px; gap:6px; }
-.ui-sel.compact .ui-sel-ic { width:18px; height:18px; border-radius:5px; }
-.ui-sel.compact .ui-sel-ic svg { width:11px; height:11px; }
-.ui-sel.compact .ui-sel-chev { width:13px; height:13px; }
-.ui-sel.drop-up .ui-sel-pop { top:auto; bottom:calc(100% + 6px); transform-origin:bottom center; }
+
+/* ── 内联胶囊模型选择器（智能对话 & Playground 统一组件） ── */
+.ui-sel.pill { width:auto; display:inline-block; }
+.ui-sel.pill .ui-sel-btn {
+  width:auto; min-height:28px; padding:4px 10px 4px 8px; gap:6px;
+  border-radius:999px; border:1px solid transparent; background:transparent;
+  color:var(--fg2); font-size:12.5px; font-weight:500;
+  box-shadow:none;
+}
+.ui-sel.pill .ui-sel-btn:hover { background:var(--panel2); border-color:var(--line); color:var(--fg); }
+.pg-composer-wrap .ui-sel.pill .ui-sel-btn:hover { background:var(--panel); }
+.ui-sel.pill.open .ui-sel-btn { background:var(--acc-soft); border-color:rgba(99,102,241,0.32); color:var(--fg); box-shadow:none; }
+.ui-sel.pill .ui-sel-ic { width:15px; height:15px; background:none; border:none; border-radius:0; color:var(--acc); }
+.ui-sel.pill .ui-sel-ic svg { width:13px; height:13px; }
+.ui-sel.pill .ui-sel-val { flex:0 1 auto; max-width:210px; font-weight:500; }
+.ui-sel.pill .ui-sel-chev { width:13px; height:13px; opacity:.75; }
+.ui-sel.drop-up .ui-sel-pop { top:auto; bottom:calc(100% + 8px); left:0; right:auto; min-width:248px; transform-origin:bottom left; }
 
 /* ── 待发消息队列 ── */
 .send-queue { flex-shrink:0; padding:6px 4px 0; width:100%; max-width:860px; margin:0 auto; }
@@ -1046,7 +1059,7 @@ function toastQuick(message, ok = true, ms = 3000) {
 const toast = async (message, title = '提示') => { await modal({ title, message, cancelText: '关闭' }); };
 
 /* ── 通用自定义下拉菜单增强器（保留原生 select 兼容自动化与表单，双向同步） ── */
-function enhanceSelect(sel, { icon = '', searchPlaceholder = '搜索选项…', searchable = true, compact = false, dropUp = false } = {}) {
+function enhanceSelect(sel, { icon = '', searchPlaceholder = '搜索选项…', searchable = true, pill = false, dropUp = false } = {}) {
   if (!sel || sel.dataset.uiEnhanced) return;
   sel.dataset.uiEnhanced = '1';
   const defIcon = icon || '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>';
@@ -1055,7 +1068,7 @@ function enhanceSelect(sel, { icon = '', searchPlaceholder = '搜索选项…', 
   const checkSvg = '<svg class="uso-chk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
 
   const wrap = document.createElement('div');
-  wrap.className = 'ui-sel' + (compact ? ' compact' : '') + (dropUp ? ' drop-up' : '');
+  wrap.className = 'ui-sel' + (pill ? ' pill' : '') + (dropUp ? ' drop-up' : '');
   sel.parentNode.insertBefore(wrap, sel);
   sel.classList.add('sr-select');
   wrap.appendChild(sel);
@@ -1830,13 +1843,13 @@ function setSelectedModel(scope, val) {
   localStorage.setItem(key, val || '');
 }
 
-async function mountModelSwitcher(selEl, scope, { allowDefault = false, dropUp = false } = {}) {
+async function mountModelSwitcher(selEl, scope, { allowDefault = false } = {}) {
   if (!selEl) return;
   const models = await loadAvailableModels();
   const cur = getSelectedModel(scope);
   const opts = [];
   if (allowDefault) {
-    opts.push(`<option value="" ${!cur ? 'selected' : ''}>模型：跟随 Agent 默认</option>`);
+    opts.push(`<option value="" data-tag="默认" ${!cur ? 'selected' : ''}>跟随 Agent 默认</option>`);
   }
   for (const m of models) {
     const selected = (cur === m.id) || (!allowDefault && !cur && m.default);
@@ -1845,7 +1858,7 @@ async function mountModelSwitcher(selEl, scope, { allowDefault = false, dropUp =
   }
   selEl.innerHTML = opts.join('') || '<option value="">默认模型</option>';
   selEl.addEventListener('change', () => setSelectedModel(scope, selEl.value));
-  enhanceSelect(selEl, { icon: MODEL_ICON_SVG, searchable: false, compact: true, dropUp });
+  enhanceSelect(selEl, { icon: MODEL_ICON_SVG, searchable: false, pill: true, dropUp: true });
 }
 
 const views = {
@@ -1871,20 +1884,22 @@ chat: async () => {
           <div class="composer-wrap">
             <div class="composer">
               <textarea id="orch-in" rows="1" placeholder="给通用主 Agent 发送消息…"></textarea>
-              <button class="send stop hidden" id="orch-stop" title="中断生成" onclick="orchStop()" style="width:auto;padding:0 13px"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span>停止</span></button>
-              <button class="send" id="orch-go" title="发送" onclick="orchSend()" style="width:auto;padding:0 14px"><span>发送</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button>
-            </div>
-            <div class="chat-foot-bar">
-              <div class="model-sel-wrap">
-                <select id="chat-model-sel" aria-label="选择对话模型"></select>
+              <div class="composer-bar">
+                <div class="composer-tools">
+                  <select id="chat-model-sel" aria-label="选择对话模型"></select>
+                </div>
+                <div class="composer-acts">
+                  <button class="send stop hidden" id="orch-stop" title="中断生成" onclick="orchStop()"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg><span>停止</span></button>
+                  <button class="send" id="orch-go" title="发送" onclick="orchSend()"><span>发送</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button>
+                </div>
               </div>
-              <div class="chat-foot-hint">通用主 Agent · 处理中可继续发消息，它们会进入上方队列，可编辑或删除</div>
             </div>
+            <div class="chat-foot">通用主 Agent · 处理中可继续发消息，它们会进入上方队列，可编辑或删除</div>
           </div>
         </div>
       </div>
     </div>`;
-  mountModelSwitcher($('#chat-model-sel'), 'chat', { allowDefault: false, dropUp: true });
+  mountModelSwitcher($('#chat-model-sel'), 'chat', { allowDefault: false });
   // 恢复上次会话（含页面刷新后的持久化会话 ID）
   await orchLoadSessions();
   if (!document.querySelector('#orch-body')) return;
@@ -2113,10 +2128,7 @@ playground: async () => {
         <div class="dot"></div>
         <div class="who">运行调试</div>
         <div class="pg-head-desc" id="pg-head-desc">${esc(cur?.description || '')}</div>
-        <div class="st pg-head-controls">
-          <div class="pg-model-wrap">
-            <select id="pg-model-sel" aria-label="选择调试模型"></select>
-          </div>
+        <div class="st">
           <select id="pg-ag" class="sr-select" aria-label="选择测试 Agent">${list.map(a=>`<option value="${a.id}" ${a.id===selId?'selected':''}>${esc(a.name)} v${a.version}</option>`).join('') || '<option value="">暂无 Agent</option>'}</select>
           <div class="pg-picker" id="pg-picker">
             <button type="button" class="pg-picker-btn" id="pg-picker-btn" aria-haspopup="listbox" aria-expanded="false">
@@ -2137,14 +2149,23 @@ playground: async () => {
       </div>
       <div class="chat-body" id="pg-body"></div>
       <div class="pg-trace-wrap" id="pg-trace"></div>
-      <div class="chat-input">
-        <textarea id="pg-in" placeholder="给 Agent 发送消息…（Enter 发送，Shift+Enter 换行）"></textarea>
-        <div class="chat-actions"><button class="act" id="pg-go">发送</button></div>
+      <div class="pg-composer-wrap">
+        <div class="composer">
+          <textarea id="pg-in" rows="1" placeholder="给 Agent 发送消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <select id="pg-model-sel" aria-label="选择调试模型"></select>
+            </div>
+            <div class="composer-acts">
+              <button class="send" id="pg-go" title="发送"><span>发送</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </div>`;
 
-  mountModelSwitcher($('#pg-model-sel'), 'pg', { allowDefault: true, dropUp: false });
+  mountModelSwitcher($('#pg-model-sel'), 'pg', { allowDefault: true });
 
   const syncPickerUI = (id) => {
     const a = list.find(x => x.id === id);
