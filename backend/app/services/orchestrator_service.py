@@ -214,10 +214,11 @@ DELEGATE_PLAN_SYSTEM = """你是主 Agent 的任务分派决策器。
 """
 
 
-def _execute_delegation(db, target: str, message: str, trace_id: str, on_event=None) -> dict:
+def _execute_delegation(db, target: str, message: str, trace_id: str, on_event=None, model: str = "") -> dict:
     """统一执行 A2A 委托：目标可能是子 Agent 或团队，底层都走 A2A task。
 
     on_event: 转发子 Agent 的实时思考事件给主对话 SSE。
+    model: 透传用户所选模型给被委托的团队 Leader / 子 Agent。
     """
     from . import team_service
     from . import agent_store as _as
@@ -225,7 +226,7 @@ def _execute_delegation(db, target: str, message: str, trace_id: str, on_event=N
     teams = {t["name"]: t for t in _as.list_teams()}
     if target in teams:
         out = team_service.delegate_to_team(db, teams[target], message, trace_id,
-                                            on_event=on_event)
+                                            on_event=on_event, model=model)
         return {"reply": out["reply"], "kind": "team", "task_id": out["leader_task_id"],
                 "state": out.get("state", "completed"), "files": out.get("files", [])}
 
@@ -235,7 +236,7 @@ def _execute_delegation(db, target: str, message: str, trace_id: str, on_event=N
         direction="internal", agent_name=target, trace_id=trace_id, message=message,
     )
     if created and task.state == "submitted":
-        task = a2a_service.run_internal_task(db, task, on_event=on_event)
+        task = a2a_service.run_internal_task(db, task, on_event=on_event, model=model)
     return {"reply": task.result or task.error or "子 Agent 未返回结果",
             "kind": "agent", "task_id": task.id, "state": task.state,
             "files": task.files or []}
@@ -481,7 +482,7 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
             if event_sink:
                 event_sink(payload)
         try:
-            out = _execute_delegation(db, target, plan["message"], trace_id, on_event=sub_sink)
+            out = _execute_delegation(db, target, plan["message"], trace_id, on_event=sub_sink, model=model)
             yield sse({"type": "delegation", "agent": target,
                        "state": out["state"], "reason": plan["thought"] or "主 Agent 判断需要专业协作",
                        "task_id": out["task_id"]})
@@ -696,7 +697,7 @@ def chat(db: Session, session: OrchestratorSession, user_text: str, model: str =
     plan = _plan_delegation(db, user_text, session.history, _published_agents(db), model=model)
     if plan:
         try:
-            out = _execute_delegation(db, plan["target"], plan["message"], trace_id)
+            out = _execute_delegation(db, plan["target"], plan["message"], trace_id, model=model)
             delegations = [{"agent": plan["target"], "task_id": out["task_id"],
                             "state": out["state"], "reason": plan["thought"],
                             "result_preview": out["reply"][:160]}]

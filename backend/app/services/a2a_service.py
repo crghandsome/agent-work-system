@@ -105,7 +105,7 @@ def _sanitize_outbound(text: str, policy: dict) -> str:
     return cleaned
 
 
-def run_internal_task(db: Session, task: A2ATask, on_event=None) -> A2ATask:
+def run_internal_task(db: Session, task: A2ATask, on_event=None, model: str = "") -> A2ATask:
     """内部 A2A：Task → 目标 Agent 的 Run。
 
     on_event: 可选回调，转发目标子 Agent ReAct 循环的实时事件（thought/tool/reasoning/content），
@@ -160,9 +160,10 @@ def run_internal_task(db: Session, task: A2ATask, on_event=None) -> A2ATask:
         "trace_id": task.trace_id,
         "parent_task_id": task.id,
         "on_event": on_event,
+        "model": model,
     })
     try:
-        run = run_service.run_agent(db, agent, task.message, use_rag=True, on_event=sub_emit)
+        run = run_service.run_agent(db, agent, task.message, use_rag=True, on_event=sub_emit, model=model)
     finally:
         _ACTIVE_A2A_CTX.reset(ctx_token)
     task.run_id = run.id

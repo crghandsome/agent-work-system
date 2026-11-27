@@ -168,6 +168,7 @@ def _a2a_delegate(db, agent, agent_name: str, message: str) -> str:
     trace_id = ctx.get("trace_id") or a2a_service.new_trace_id()
     parent_task_id = ctx.get("parent_task_id") or ""
     on_event = ctx.get("on_event")
+    model = ctx.get("model") or ""
 
     # 避免自委托死循环
     if agent and agent.name == agent_name:
@@ -183,7 +184,7 @@ def _a2a_delegate(db, agent, agent_name: str, message: str) -> str:
         message=message,
     )
     if created and task.state == "submitted":
-        task = a2a_service.run_internal_task(db, task, on_event=on_event)
+        task = a2a_service.run_internal_task(db, task, on_event=on_event, model=model)
     out = f"[{task.state}] {task.result or task.error or ''}"
     if task.files:
         out += "\n" + "\n".join(
