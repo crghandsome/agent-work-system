@@ -50,12 +50,86 @@ def list_tools() -> list[dict]:
             for t in TOOLS.values()]
 
 
+def resolve_agent_plugin_capabilities(db: Session | None, agent) -> dict:
+    """解析 Agent 所挂载 DSH Host 插件对外暴露的动态工具与禁用工具规则。"""
+    empty = {"tools": [], "restricted_tools": [], "mounted": []}
+    if agent is None or not getattr(agent, "plugin_keys", None):
+        return empty
+    try:
+        from . import plugin_runtime_client
+        from .run_service import _has_cordis_bundle, agent_scope_of, resolve_agent_mounted_plugins
+
+        mounted = [m for m in resolve_agent_mounted_plugins(db, agent) if _has_cordis_bundle(m["key"])]
+        if not mounted:
+            return empty
+        resolved = plugin_runtime_client.resolve_agent(agent_scope_of(agent), mounted)
+        return {
+            "tools": resolved.get("tools") or [],
+            "restricted_tools": resolved.get("restricted_tools") or [],
+            "mounted": mounted,
+        }
+    except Exception:
+        return empty
+
+
+def list_tools_for_agent(db: Session | None = None, agent=None) -> list[dict]:
+    """返回指定 Agent 可见的工具列表（过滤 ctx.tools.restrict 并追加 ctx.tools.register 工具）。"""
+    base = list_tools()
+    if agent is None:
+        return base
+    caps = resolve_agent_plugin_capabilities(db, agent)
+    restricted = set(caps.get("restricted_tools") or [])
+    visible = [t for t in base if t["name"] not in restricted]
+    seen_idx = {t["name"]: i for i, t in enumerate(visible)}
+    for pt in caps.get("tools") or []:
+        tname = pt.get("name")
+        if not tname or tname in restricted:
+            continue
+        item = {
+            "name": tname,
+            "description": pt.get("description", ""),
+            "parameters": pt.get("parameters") or {"type": "object", "properties": {}},
+            "source": f"plugin:{pt.get('plugin_key', '')}",
+        }
+        if tname in seen_idx:
+            visible[seen_idx[tname]] = item
+        else:
+            seen_idx[tname] = len(visible)
+            visible.append(item)
+    return visible
+
+
 def get_tool(name: str) -> dict | None:
     return TOOLS.get(name)
 
 
 def invoke(db: Session, agent, name: str, args: dict) -> str:
-    """调用工具，返回字符串结果（供 LLM 观察）。"""
+    """调用工具（内置/MCP/插件动态注册工具），返回字符串结果（供 LLM 观察）。"""
+    if agent is not None and getattr(agent, "plugin_keys", None):
+        caps = resolve_agent_plugin_capabilities(db, agent)
+        if name in set(caps.get("restricted_tools") or []):
+            return f"[插件限制] 工具 {name} 已被当前 Agent 插件策略隐藏或禁用"
+        if any(pt.get("name") == name for pt in (caps.get("tools") or [])):
+            try:
+                from . import plugin_runtime_client
+                from .run_service import agent_scope_of
+
+                res = plugin_runtime_client.execute_tool(
+                    agent_scope_of(agent),
+                    caps["mounted"],
+                    name,
+                    args=args or {},
+                    context={
+                        "agent_id": getattr(agent, "id", ""),
+                        "agent_name": getattr(agent, "name", ""),
+                    },
+                )
+                if res.get("ok"):
+                    return str(res.get("result", ""))
+                return f"插件工具 {name} 执行失败: {res.get('error', 'unknown error')}"
+            except Exception as exc:
+                return f"插件工具 {name} 执行失败: {type(exc).__name__}: {exc}"
+
     t = TOOLS.get(name)
     if not t:
         return f"工具不存在: {name}。可用工具: {list(TOOLS)}"

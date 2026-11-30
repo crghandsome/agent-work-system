@@ -6,14 +6,17 @@ from sqlalchemy.orm import Session
 from ..models import Agent, Plugin, Skill, new_id
 from ..plugins.builtin import PLUGIN_REGISTRY, WorkflowRunner
 
-# 槽位 → 扩展点（memory/intent 单槽位互斥；compress 与 workflow 支持多实例管道叠加）
+# 槽位 → 扩展点（memory/intent 单槽位互斥；compress/workflow/tool/host 支持多实例管道叠加）
 SLOTS: dict[str, str] = {
     "memory": "MemoryProvider",
     "intent": "IntentRecognizer",
     "compress": "ContextCompressor",
     "workflow": "WorkflowNode",
+    "tool": "ToolProvider",
+    "host": "HostPlugin",
 }
-PIPELINE_SLOTS = {"compress", "workflow"}
+PIPELINE_SLOTS = {"compress", "workflow", "tool", "host"}
+HOST_COMPAT_EPS = {"WorkflowNode", "ToolProvider", "HostPlugin", "ClientUI"}
 
 
 def base_slot(slot: str) -> str:
@@ -50,11 +53,22 @@ def validate_assembly(db: Session, *, skill_keys: list[str], plugin_keys: dict[s
         plugin = db.query(Plugin).filter(Plugin.key == key, Plugin.enabled.is_(True)).first()
         if plugin is None:
             raise AssemblyValidationError("dependency-missing", f"槽位 '{slot}' 引用的插件 '{key}' 不存在或已禁用")
-        if plugin.extension_point != SLOTS[bslot]:
+        if bslot in ("workflow", "tool", "host"):
+            if plugin.extension_point not in HOST_COMPAT_EPS:
+                raise AssemblyValidationError(
+                    "slot-mismatch",
+                    f"插件 '{key}' 的扩展点 {plugin.extension_point} 与槽位 '{slot}'({SLOTS[bslot]}) 不匹配",
+                )
+        elif plugin.extension_point != SLOTS[bslot]:
             raise AssemblyValidationError(
                 "slot-mismatch",
                 f"插件 '{key}' 的扩展点 {plugin.extension_point} 与槽位 '{slot}'({SLOTS[bslot]}) 不匹配",
             )
+        if (plugin.config or {}).get("_dsh_kind") == "ui-only" or plugin.extension_point == "ClientUI":
+            warnings.append({
+                "rule": "ui-only-plugin",
+                "message": f"插件 '{key}' 为纯 DSH 客户端 UI 插件，在后端 Agent 运行时不会执行逻辑",
+            })
 
     # 2. 依赖锁定：skill_keys 必须全部存在且为 published
     for key in skill_keys:

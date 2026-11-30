@@ -141,7 +141,7 @@ def _prepare_plugin_context(db, agent, goal: str) -> tuple[str, list[dict], obje
     parts = []
     if getattr(ctx, "intent", None):
         parts.append(f"意图识别：{ctx.intent}")
-    if getattr(ctx, "memory", None):
+    if getattr(ctx, "memory", None) and "历史记忆（跨轮召回）" not in (getattr(ctx, "injected_system", "") or ""):
         parts.append("历史记忆（跨轮召回）：\n" + "\n".join(ctx.memory))
     if getattr(ctx, "retrieved_chunks", None):
         # 经过 compress_truncate 压缩后不再二次硬截断，未压缩时用 800 字兜底
@@ -232,7 +232,7 @@ def run_agent_loop(
     tool_registry.init_builtin_tools()
     tools_desc = "\n".join(
         f"- {t['name']}: {t['description']} 参数: {json.dumps(t['parameters'], ensure_ascii=False)}"
-        for t in tool_registry.list_tools()
+        for t in tool_registry.list_tools_for_agent(db, agent)
     )
     system = LOOP_SYSTEM.replace("{tools}", tools_desc).replace("{goal}", goal)
 

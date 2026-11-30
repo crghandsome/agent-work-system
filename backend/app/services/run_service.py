@@ -44,13 +44,95 @@ def _resolve_plugin_config(db, key: str, agent: Agent | None = None, slot: str |
     return {**base_cfg, **ag_cfg}, True
 
 
+def agent_scope_of(agent: Agent | None, ctx=None) -> str:
+    """提取稳定的 Agent 作用域键（用于 plugin-runtime 挂载隔离与 ctx.storage 持久化）。"""
+    if ctx is not None and getattr(ctx, "session_key", ""):
+        prefix = str(ctx.session_key).split(":", 1)[0].strip()
+        if prefix:
+            return prefix
+    if agent is not None:
+        return getattr(agent, "name", "") or getattr(agent, "id", "") or "default"
+    return "default"
+
+
+def _has_cordis_bundle(key: str) -> bool:
+    """判断插件在 plugins/<key>/ 下是否具备标准 DSH Cordis Bundle 入口。"""
+    try:
+        from .artifact_store import plugin_dir
+
+        d = plugin_dir(key)
+        return (d / "package.json").is_file() and (
+            (d / "index.js").is_file() or (d / "lib" / "index.js").is_file()
+        )
+    except Exception:
+        return False
+
+
+def resolve_agent_mounted_plugins(db, agent: Agent | None) -> list[dict]:
+    """解析 Agent 挂载且已启用的插件列表 [{key, slot, config}]。"""
+    if agent is None or not getattr(agent, "plugin_keys", None):
+        return []
+    out: list[dict] = []
+    for slot, key in (agent.plugin_keys or {}).items():
+        cfg, enabled = _resolve_plugin_config(db, key, agent, slot=slot)
+        if enabled:
+            out.append({"key": key, "slot": slot, "config": cfg})
+    return out
+
+
 def _apply_plugin(db, key: str, ctx, agent: Agent | None = None, *,
                   slot: str | None = None, hook: str = "before_llm",
                   hook_data: dict | None = None) -> tuple[dict, bool]:
-    """执行插件：先检查启用状态并合并配置；内置走 PLUGIN_REGISTRY，用户安装走配置驱动执行器。"""
+    """执行插件：优先经由 Node.js Cordis Sidecar (plugin-runtime) 运行标准 DSH Bundle，
+    未配 Bundle 或 Sidecar 不可用时无缝回退 Python 内置类/配置驱动执行器。"""
     cfg, enabled = _resolve_plugin_config(db, key, agent, slot=slot)
     if not enabled:
         return {"skipped": True, "reason": f"插件 {key} 已停用"}, key in PLUGIN_REGISTRY
+
+    if hook == "before_llm" and _has_cordis_bundle(key):
+        try:
+            from . import plugin_runtime_client
+
+            res = plugin_runtime_client.run_hook(
+                agent_scope_of(agent, ctx),
+                [{"key": key, "slot": slot or key, "config": cfg}],
+                "before_llm",
+                context={
+                    "user_input": getattr(ctx, "user_input", ""),
+                    "agent_id": getattr(ctx, "agent_id", ""),
+                    "session_key": getattr(ctx, "session_key", ""),
+                    "intent": getattr(ctx, "intent", {}),
+                    "memory": getattr(ctx, "memory", []),
+                    "retrieved_chunks": getattr(ctx, "retrieved_chunks", []),
+                    "injected_system": getattr(ctx, "injected_system", ""),
+                    "skip_rag": bool(getattr(ctx, "skip_rag", False)),
+                    "rag_top_k": getattr(ctx, "rag_top_k", None),
+                    "compressed": bool(getattr(ctx, "compressed", False)),
+                },
+            )
+            if isinstance(res.get("intent"), dict) and res["intent"]:
+                ctx.intent = res["intent"]
+            if isinstance(res.get("memory"), list):
+                ctx.memory = res["memory"]
+            if isinstance(res.get("retrieved_chunks"), list):
+                ctx.retrieved_chunks = res["retrieved_chunks"]
+            if isinstance(res.get("injected_system"), str):
+                ctx.injected_system = res["injected_system"]
+            if isinstance(res.get("skip_rag"), bool):
+                ctx.skip_rag = res["skip_rag"]
+            if res.get("rag_top_k"):
+                ctx.rag_top_k = int(res["rag_top_k"])
+            if isinstance(res.get("compressed"), bool):
+                ctx.compressed = res["compressed"]
+            tr_res = dict((res.get("traces") or [{}])[0].get("result") or {})
+            tr_res["runtime"] = "dsh-cordis-node"
+            if res.get("block"):
+                tr_res["block"] = True
+                tr_res["block_message"] = str(res.get("block_message") or "请求已被安全插件拦截")
+            return tr_res, (key in PLUGIN_REGISTRY)
+        except Exception:
+            pass
+
     if key in PLUGIN_REGISTRY:
         if hook == "before_llm":
             return PLUGIN_REGISTRY[key].apply(ctx, cfg), True
@@ -79,7 +161,43 @@ def run_lifecycle_hook(db, agent: Agent, ctx: PluginContext, hook: str,
         cfg, enabled = _resolve_plugin_config(db, key, agent, slot=slot)
         if not enabled:
             continue
-        # 1. 内置插件后置钩子（如 MemoryPlugin.after_run）
+
+        # 0. 标准 DSH Cordis Bundle 优先经 plugin-runtime 执行
+        if _has_cordis_bundle(key):
+            try:
+                from . import plugin_runtime_client
+
+                res = plugin_runtime_client.run_hook(
+                    agent_scope_of(agent, ctx),
+                    [{"key": key, "slot": slot, "config": cfg}],
+                    hook,
+                    context={
+                        "user_input": getattr(ctx, "user_input", ""),
+                        "agent_id": getattr(ctx, "agent_id", ""),
+                        "session_key": getattr(ctx, "session_key", ""),
+                    },
+                    hook_data=state,
+                )
+                if hook == "before_tool" and isinstance(res.get("args"), dict):
+                    state["args"] = res["args"]
+                if hook == "after_tool" and isinstance(res.get("observation"), str):
+                    state["observation"] = res["observation"]
+                if hook == "after_llm" and isinstance(res.get("answer"), str):
+                    state["answer"] = res["answer"]
+                r_traces = res.get("traces") or []
+                if r_traces or res.get("block"):
+                    tr_res = dict((r_traces[0] if r_traces else {}).get("result") or {})
+                    tr_res["runtime"] = "dsh-cordis-node"
+                    traces.append({"stage": hook, "plugin": key, "slot": slot, "result": tr_res})
+                if res.get("block"):
+                    state["block"] = True
+                    state["block_message"] = str(res.get("block_message") or "请求已被安全插件拦截")
+                    break
+                continue
+            except Exception:
+                pass
+
+        # 1. 回退：内置插件后置钩子（如 MemoryPlugin.after_run）
         if key in PLUGIN_REGISTRY:
             plugin_obj = PLUGIN_REGISTRY[key]
             if hook == "after_llm" and hasattr(plugin_obj, "after_run"):
@@ -90,7 +208,7 @@ def run_lifecycle_hook(db, agent: Agent, ctx: PluginContext, hook: str,
                     traces.append({"stage": hook, "plugin": key, "slot": slot, "error": str(exc)})
             continue
 
-        # 2. 用户配置插件 / http_webhook / content_filter
+        # 2. 回退：用户配置插件 / http_webhook / content_filter
         if hook not in plugin_runner.configured_hooks(cfg):
             continue
         p = plugin_runner.resolve(db, key)
@@ -129,6 +247,8 @@ EP_STAGE = {
     "ContextCompressor": "compress",
     "MemoryProvider": "memory",
     "WorkflowNode": "workflow_node",
+    "ToolProvider": "workflow_node",
+    "HostPlugin": "workflow_node",
 }
 AUTO_STAGES = ["intent", "rag", "compress", "memory", "workflow_node", "llm"]
 
