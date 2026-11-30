@@ -5,7 +5,8 @@ import json
 import os
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -339,11 +340,21 @@ def dsh_export_skill(name: str):
 
 
 @router.post("/dsh/export/plugins/{key}")
-def dsh_export_plugin(key: str, db: Session = Depends(get_db)):
+def dsh_export_plugin(key: str, sync_dsh_home: bool = False, db: Session = Depends(get_db)):
     from ..services import dsh_export_service
 
     try:
-        return dsh_export_service.export_plugin_to_dsh(db, key)
+        return dsh_export_service.export_plugin_to_dsh(db, key, sync_dsh_home=sync_dsh_home)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@router.post("/dsh/export/mcp/{name}")
+def dsh_export_mcp(name: str, sync_dsh_home: bool = False, db: Session = Depends(get_db)):
+    from ..services import dsh_export_service
+
+    try:
+        return dsh_export_service.export_mcp_to_dsh(db, name, sync_dsh_home=sync_dsh_home)
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc))
 
@@ -360,6 +371,17 @@ def dsh_home_info():
     from ..services.dsh_export_service import dsh_home
 
     return {"dsh_home": str(dsh_home()), "exists": dsh_home().exists()}
+
+
+@router.get("/dsh/installed")
+def dsh_installed_bundles():
+    """扫描本机 DSH_HOME 已安装的插件包，供一键导入本平台。"""
+    from ..services import plugin_runtime_client
+
+    try:
+        return plugin_runtime_client.list_dsh_installed()
+    except Exception as exc:
+        raise HTTPException(503, f"plugin-runtime 不可用: {exc}")
 
 
 # ══ 插件市场：安装/启停/修改/卸载（对齐 DSH 插件思想）══
@@ -397,21 +419,151 @@ def plugin_install(body: PluginInstallIn, db: Session = Depends(get_db)):
 
 class PluginLocalIn(BaseModel):
     directory: str  # 本地插件目录（含 package.json 或 plugin.json）
+    overwrite: bool = False
 
 
 @router.post("/plugins/install-local")
 def plugin_install_local(body: PluginLocalIn, db: Session = Depends(get_db)):
-    """从本地目录安装插件（解析 bundle 清单）。"""
-    from ..services import asset_sync
-    from ..services.plugin_service import install_from_manifest, parse_bundle_manifest, to_dict
+    """从本地目录真实安装标准 DSH Bundle（完整复制文件、安装依赖并识别能力）。"""
+    import shutil
+    import uuid
+    from pathlib import Path
+    from ..services import asset_sync, plugin_runtime_client
+    from ..services.artifact_store import plugins_root
+    from ..services.plugin_service import register_installed_bundle, to_dict
+
+    staging = None
+    try:
+        raw_dir = body.directory.strip()
+        p_dir = Path(raw_dir)
+        allowed_runtime_prefixes = ("/srv/data/artifacts", "/dsh-home", "/srv/app/dsh-exports")
+        if raw_dir.startswith(allowed_runtime_prefixes):
+            desc = plugin_runtime_client.install_bundle("local_dir", raw_dir, overwrite=body.overwrite)
+        elif p_dir.is_dir():
+            staging = plugins_root() / ".staging" / uuid.uuid4().hex[:12]
+            pkg_dst = staging / "pkg"
+            shutil.copytree(p_dir, pkg_dst, ignore=shutil.ignore_patterns("node_modules", ".git"))
+            desc = plugin_runtime_client.install_bundle("staged", str(pkg_dst), overwrite=body.overwrite)
+        else:
+            desc = plugin_runtime_client.install_bundle("local_dir", raw_dir, overwrite=body.overwrite)
+        p, info = register_installed_bundle(db, desc, source="local", source_url=raw_dir, overwrite=body.overwrite)
+    except ValueError as exc:
+        raise HTTPException(409 if "已存在" in str(exc) or "已安装" in str(exc) else 422, str(exc))
+    except Exception as exc:
+        raise HTTPException(422, str(exc))
+    finally:
+        if staging and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    asset_sync.mark_synced("plugins", db)
+    return {**to_dict(p), "install_info": info}
+
+
+class PluginDshIn(BaseModel):
+    target: str  # DSH_HOME 中的包名（如 @deepseek-ai/dsh-client-ui-aqua）或目录
+    overwrite: bool = False
+
+
+@router.post("/plugins/install-dsh")
+def plugin_install_dsh(body: PluginDshIn, db: Session = Depends(get_db)):
+    """从本机 DSH_HOME 一键导入已安装的 DSH Bundle 插件。"""
+    from ..services import asset_sync, plugin_runtime_client
+    from ..services.plugin_service import register_installed_bundle, to_dict
 
     try:
-        manifest = parse_bundle_manifest(body.directory)
-        p = install_from_manifest(db, manifest, source="local", source_url=body.directory)
-    except (ValueError, OSError, json.JSONDecodeError) as exc:
-        raise HTTPException(422, str(exc))
+        desc = plugin_runtime_client.install_bundle("dsh_home", body.target, overwrite=body.overwrite)
+        p, info = register_installed_bundle(
+            db, desc, source="dsh_home", source_url=body.target, overwrite=body.overwrite
+        )
+    except ValueError as exc:
+        raise HTTPException(409 if "已存在" in str(exc) or "已安装" in str(exc) else 422, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, f"导入 DSH 插件失败: {exc}")
     asset_sync.mark_synced("plugins", db)
-    return to_dict(p)
+    return {**to_dict(p), "install_info": info}
+
+
+class PluginRemoteIn(BaseModel):
+    spec: str       # GitHub URL / github:owner/repo / .tgz URL / npm 包名
+    key: str = ""
+    overwrite: bool = False
+
+
+@router.post("/plugins/install-remote")
+def plugin_install_remote(body: PluginRemoteIn, db: Session = Depends(get_db)):
+    """从 GitHub 仓库或 npm 在线拉取安装标准 DSH Bundle 插件。"""
+    from ..services import asset_sync, plugin_runtime_client
+    from ..services.plugin_service import register_installed_bundle, to_dict
+
+    try:
+        desc = plugin_runtime_client.install_bundle(
+            "remote", body.spec, key_override=body.key, overwrite=body.overwrite
+        )
+        p, info = register_installed_bundle(
+            db, desc, source="github" if "github" in body.spec.lower() else "npm",
+            source_url=body.spec, overwrite=body.overwrite,
+        )
+    except ValueError as exc:
+        raise HTTPException(409 if "已存在" in str(exc) or "已安装" in str(exc) else 422, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, f"远程安装失败: {exc}")
+    asset_sync.mark_synced("plugins", db)
+    return {**to_dict(p), "install_info": info}
+
+
+@router.post("/plugins/install-upload")
+async def plugin_install_upload(
+    file: UploadFile = File(...),
+    overwrite: bool = Form(False),
+    db: Session = Depends(get_db),
+):
+    """上传 .tgz / .tar.gz / .zip DSH 插件包安装到平台。"""
+    import shutil
+    import uuid
+    import zipfile
+    from pathlib import Path
+    from ..services import asset_sync, plugin_runtime_client
+    from ..services.artifact_store import plugins_root
+    from ..services.plugin_service import register_installed_bundle, to_dict
+
+    fname = (file.filename or "").lower()
+    if not fname.endswith((".tgz", ".tar.gz", ".zip")):
+        raise HTTPException(422, "仅支持上传 .tgz、.tar.gz 或 .zip 格式的 DSH 插件包")
+
+    staging = plugins_root() / ".staging" / uuid.uuid4().hex[:12]
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        data = await file.read()
+        if fname.endswith(".zip"):
+            import io
+
+            unpack = staging / "zip"
+            unpack.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    target = (unpack / member.filename).resolve()
+                    if not str(target).startswith(str(unpack.resolve())):
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(member))
+            desc = plugin_runtime_client.install_bundle("staged", str(unpack), overwrite=overwrite)
+        else:
+            tgz_path = staging / "bundle.tgz"
+            tgz_path.write_bytes(data)
+            desc = plugin_runtime_client.install_bundle("archive", str(tgz_path), overwrite=overwrite)
+
+        p, info = register_installed_bundle(
+            db, desc, source="upload", source_url=file.filename or "", overwrite=overwrite
+        )
+    except ValueError as exc:
+        raise HTTPException(409 if "已存在" in str(exc) or "已安装" in str(exc) else 422, str(exc))
+    except Exception as exc:
+        raise HTTPException(422, f"插件包解析安装失败: {exc}")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    asset_sync.mark_synced("plugins", db)
+    return {**to_dict(p), "install_info": info}
 
 
 @router.get("/plugins/managed")
@@ -493,6 +645,59 @@ def plugin_runtime_bundles():
         return {"bundles": plugin_runtime_client.list_bundles()}
     except Exception as exc:
         raise HTTPException(503, f"plugin-runtime 不可用: {exc}")
+
+
+@router.get("/plugins/{key}/bundle.tgz")
+def plugin_download_tgz(key: str, db: Session = Depends(get_db)):
+    """打包下载标准 DSH Bundle（.tgz），可直接上传至 DSH 客户端安装运行。"""
+    from ..services import dsh_export_service
+
+    try:
+        filename, data = dsh_export_service.pack_plugin_tgz(db, key)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    return Response(
+        content=data,
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/plugins/{key}/icon")
+def plugin_icon(key: str):
+    """返回插件目录导出的 SVG/PNG 图标。"""
+    from ..services.artifact_store import plugin_dir
+
+    d = plugin_dir(key)
+    for rel, mime in (("icon.svg", "image/svg+xml"), ("icon.png", "image/png"), ("icons/icon.png", "image/png")):
+        f = d / rel
+        if f.is_file():
+            return Response(content=f.read_bytes(), media_type=mime)
+    raise HTTPException(404, "插件无图标文件")
+
+
+@router.get("/plugins/{key}/detail")
+def plugin_detail(key: str):
+    """返回插件详情文档、index.js 与 cordis.patch.yml 源码内容。"""
+    from ..services.artifact_store import plugin_dir
+
+    d = plugin_dir(key)
+    if not d.is_dir():
+        raise HTTPException(404, f"插件目录不存在: {key}")
+
+    def _read_first(*rels: str) -> str:
+        for rel in rels:
+            f = d / rel
+            if f.is_file():
+                return f.read_text(encoding="utf-8", errors="replace")
+        return ""
+
+    return {
+        "key": key,
+        "markdown": _read_first("README.md", "detail.zh.md", "detail.en.md"),
+        "index_js": _read_first("index.js", "lib/index.js"),
+        "patch_yml": _read_first("cordis.patch.yml"),
+    }
 
 
 @router.delete("/plugins/{key}")

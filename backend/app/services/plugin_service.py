@@ -187,6 +187,138 @@ def install_plugin(db: Session, *, key: str, name: str, description: str,
     return p
 
 
+def _import_mcp_entries_from_bundle(db: Session, mcp_entries: list[dict], bundle_key: str) -> list[str]:
+    """把 DSH configuration-only MCP Bundle 中的 dsh-mcp-client 条目自动注册到平台 MCP 服务。"""
+    from ..models import MCPServer
+    from . import mcp_service
+
+    imported: list[str] = []
+    for idx, entry in enumerate(mcp_entries or []):
+        if not isinstance(entry, dict):
+            continue
+        raw_name = str(entry.get("serverName") or entry.get("id") or f"{bundle_key}_{idx}")
+        srv_name = re.sub(r"[^a-zA-Z0-9_-]", "-", raw_name).strip("-") or bundle_key
+        raw_tr = str(entry.get("transport") or "http").lower()
+        transport = "stdio" if raw_tr == "stdio" else ("sse" if raw_tr == "sse" else "http")
+        endpoint = str(entry.get("url") or entry.get("endpoint") or "")
+        cmd = str(entry.get("command") or "")
+        args = entry.get("args") or []
+        if cmd and isinstance(args, list) and args:
+            cmd = " ".join([cmd, *[str(a) for a in args]])
+
+        srv = db.query(MCPServer).filter(MCPServer.name == srv_name).first()
+        if srv is None:
+            srv = MCPServer(id=new_id("mcp"), name=srv_name)
+            db.add(srv)
+        srv.transport = transport
+        srv.endpoint = endpoint
+        srv.command = cmd
+        srv.env_json = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+        srv.headers_json = entry.get("headers") if isinstance(entry.get("headers"), dict) else {}
+        srv.enabled = True
+        if not srv.description:
+            srv.description = f"从 DSH MCP Bundle「{bundle_key}」导入的 MCP 服务"
+        srv.category = mcp_service.classify(srv.description)
+        db.flush()
+        mcp_service.save_config(srv)
+        # 尝试发现工具（若服务当前不可达则保留配置不中断导入）
+        try:
+            mcp_service.connect_server(db, srv)
+        except Exception:
+            pass
+        imported.append(srv_name)
+    return imported
+
+
+def register_installed_bundle(
+    db: Session,
+    desc: dict,
+    *,
+    source: str,
+    source_url: str = "",
+    overwrite: bool = False,
+) -> tuple[Plugin, dict]:
+    """把已落盘到 plugins/<key>/ 的标准 DSH Bundle 注册/更新到数据库，并自动探测工具与分类。"""
+    from . import plugin_runtime_client
+
+    key = _safe_key(str(desc.get("key") or ""))
+    existing = db.query(Plugin).filter(Plugin.key == key).first()
+    if existing and not overwrite:
+        raise ValueError(f"插件 '{key}' 已安装，请先卸载")
+
+    kind = str(desc.get("kind") or "host")
+    cfg = dict(desc.get("default_config") or {})
+    extra_info = {
+        "kind": kind,
+        "mcp_servers": [],
+        "dsh_tools": [],
+        "dep_warning": str(desc.get("dep_warning") or ""),
+    }
+
+    if kind == "mcp-bundle":
+        imported_mcps = _import_mcp_entries_from_bundle(db, desc.get("mcp_entries") or [], key)
+        extra_info["mcp_servers"] = imported_mcps
+        ep = "WorkflowNode"
+        slot_sem = "pipeline"
+        cfg["_dsh_kind"] = "mcp-bundle"
+        cfg["_mcp_servers"] = imported_mcps
+        default_mech = f"DSH MCP 配置包：已自动接入 MCP 服务 {', '.join(imported_mcps) or '（无条目）'}。"
+    elif kind == "ui-only":
+        ep = "ClientUI"
+        slot_sem = "pipeline"
+        cfg["_dsh_kind"] = "ui-only"
+        default_mech = "DSH 客户端 UI 主题/界面插件（仅在 DSH 客户端界面生效，不注入后端 Agent 逻辑）。"
+    else:
+        probe_scope = f"_probe_{key}"
+        tool_names: list[str] = []
+        try:
+            caps = plugin_runtime_client.resolve_agent(
+                probe_scope, [{"key": key, "slot": f"host:{key}", "config": cfg}]
+            )
+            tool_names = [t["name"] for t in (caps.get("tools") or []) if t.get("name")]
+        except Exception:
+            pass
+        finally:
+            try:
+                plugin_runtime_client.reload(probe_scope)
+            except Exception:
+                pass
+        extra_info["dsh_tools"] = tool_names
+        ep = "ToolProvider" if tool_names else (desc.get("extension_point") or "HostPlugin")
+        slot_sem = "pipeline"
+        cfg["_dsh_kind"] = "host"
+        cfg["_dsh_tools"] = tool_names
+        default_mech = (
+            f"DSH Host 插件（Node Cordis 运行时）：暴露工具 {', '.join(tool_names)}。"
+            if tool_names
+            else "DSH Host 插件（通过 Node Cordis 运行时注入提示词/生命周期钩子）。"
+        )
+
+    p = existing or Plugin(id=new_id("plugin"), key=key)
+    if existing is None:
+        db.add(p)
+    p.name = str(desc.get("title") or desc.get("package_name") or key)
+    p.description = str(desc.get("description") or "")
+    p.mechanism = str(desc.get("mechanism") or default_mech)
+    p.extension_point = ep
+    p.slot_semantics = slot_sem
+    p.config_schema = desc.get("config_schema") or {}
+    p.config = cfg
+    p.builtin = False
+    p.enabled = True
+    p.source = source
+    p.source_url = source_url or str(desc.get("package_name") or "")
+    p.version_str = str(desc.get("version") or "1.0.0")
+    p.author = str(desc.get("author") or "")
+    p.user_editable = True
+    p.install_path = f"plugins/{key}"
+    db.flush()
+    audit(db, "plugin.install", target=f"plugin:{key}", detail={"source": source, **extra_info})
+    sync_plugin_to_disk(db, p)
+    db.commit()
+    return p, extra_info
+
+
 def install_from_manifest(db: Session, manifest: dict, *, source: str, source_url: str = "") -> Plugin:
     """按 bundle 清单安装（GitHub/本地目录解析出的 manifest）。
 
@@ -289,13 +421,24 @@ def uninstall_plugin(db: Session, key: str) -> bool:
 
 
 def to_dict(p: Plugin) -> dict:
+    from .artifact_store import plugin_dir
+
+    cfg = p.config or {}
+    d = plugin_dir(p.key)
+    has_icon = (d / "icon.svg").is_file() or (d / "icon.png").is_file()
+    has_detail = (d / "README.md").is_file() or (d / "detail.zh.md").is_file()
     return {
         "id": p.id, "key": p.key, "name": p.name, "description": p.description,
         "mechanism": p.mechanism,
         "extension_point": p.extension_point, "slot_semantics": p.slot_semantics,
-        "config_schema": p.config_schema or {}, "config": p.config or {},
+        "config_schema": p.config_schema or {}, "config": cfg,
         "builtin": bool(p.builtin), "enabled": bool(p.enabled),
         "source": p.source, "source_url": p.source_url,
         "version": p.version_str, "author": p.author,
         "user_editable": bool(p.user_editable), "install_path": p.install_path,
+        "dsh_kind": cfg.get("_dsh_kind", "ui-only" if p.extension_point == "ClientUI" else "host"),
+        "dsh_tools": cfg.get("_dsh_tools", []),
+        "mcp_servers": cfg.get("_mcp_servers", []),
+        "has_icon": has_icon,
+        "has_detail": has_detail,
     }

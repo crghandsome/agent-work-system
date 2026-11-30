@@ -94,3 +94,37 @@ def reload(agent_scope: str = "") -> dict:
         r = c.post("/runtime/reload", json={"agent_scope": agent_scope})
         r.raise_for_status()
         return r.json()
+
+
+def list_dsh_installed() -> dict:
+    with _client(timeout=15.0) as c:
+        r = c.get("/dsh/installed")
+        r.raise_for_status()
+        return r.json()
+
+
+def install_bundle(
+    source_type: str,
+    target: str,
+    *,
+    key_override: str = "",
+    overwrite: bool = False,
+) -> dict:
+    with _client(timeout=90.0) as c:
+        r = c.post(
+            "/bundles/install",
+            json={
+                "source_type": source_type,
+                "target": target,
+                "key_override": key_override,
+                "overwrite": overwrite,
+            },
+        )
+        if r.status_code in (409, 422, 400):
+            try:
+                msg = r.json().get("error") or r.text
+            except Exception:
+                msg = r.text
+            raise ValueError(msg)
+        r.raise_for_status()
+        return r.json()

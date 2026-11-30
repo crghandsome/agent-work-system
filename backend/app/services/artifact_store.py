@@ -409,7 +409,7 @@ def scan_plugin_dirs() -> list[dict]:
     """扫描 plugins 目录，返回每个插件的清单（用于重建索引）。"""
     out = []
     for d in sorted(plugins_root().iterdir()):
-        if not d.is_dir():
+        if not d.is_dir() or d.name.startswith("."):
             continue
         mf = read_plugin_manifest(d.name)
         if not mf:

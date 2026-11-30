@@ -99,8 +99,13 @@ def build_dsh_bundle(plugin: Plugin, target_root: Path) -> dict:
     }
 
 
-def export_plugin_to_dsh(db: Session, key: str, target_root: Path | None = None) -> dict:
-    """导出插件为 DSH bundle（默认写到工作区的 dsh-exports/plugins/）。"""
+def export_plugin_to_dsh(
+    db: Session,
+    key: str,
+    target_root: Path | None = None,
+    sync_dsh_home: bool = False,
+) -> dict:
+    """导出插件为 DSH bundle（默认写到工作区的 dsh-exports/plugins/；可选同步安装到 DSH_HOME/plugins/@local/）。"""
     p = db.query(Plugin).filter(Plugin.key == key).first()
     if not p:
         raise FileNotFoundError(f"插件不存在: {key}")
@@ -119,7 +124,97 @@ def export_plugin_to_dsh(db: Session, key: str, target_root: Path | None = None)
         attr = {"version": "version_str"}.get(k, k)
         if hasattr(view, attr):
             setattr(view, attr, v)
-    return build_dsh_bundle(view, root)
+    res = build_dsh_bundle(view, root)
+    if sync_dsh_home and dsh_home().exists():
+        dest = dsh_home() / "plugins" / "@local" / f"aws-{key}"
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(res["path"], dest)
+        res["dsh_home_path"] = str(dest)
+    return res
+
+
+def pack_plugin_tgz(db: Session, key: str) -> tuple[str, bytes]:
+    """把插件打包成可直接上传给 DSH `Plugins > Add plugin (.tgz)` 的标准 npm 包（package/ 前缀）。"""
+    import io
+    import tarfile
+
+    res = export_plugin_to_dsh(db, key)
+    src = Path(res["path"])
+    pkg = json.loads((src / "package.json").read_text(encoding="utf-8"))
+    ver = str(pkg.get("version") or "1.0.0")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for f in sorted(src.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(src).as_posix()
+            if rel == "plugin.json" or rel.startswith("node_modules/") or rel.startswith(".git/"):
+                continue
+            tf.add(f, arcname=f"package/{rel}")
+    return f"aws-{key}-{ver}.tgz", buf.getvalue()
+
+
+def export_mcp_to_dsh(db: Session, server_name: str, sync_dsh_home: bool = False) -> dict:
+    """将平台已配置的一个 MCP Server 导出为标准 DSH 2 文件纯配置型 MCP Bundle。"""
+    import shlex
+    import yaml
+    from ..models import MCPServer
+
+    srv = db.query(MCPServer).filter(MCPServer.name == server_name).first()
+    if not srv:
+        raise FileNotFoundError(f"MCP 服务不存在: {server_name}")
+    root = Path(os.environ.get("AWS_DSH_EXPORT_DIR", "dsh-exports")).resolve() / "mcp"
+    d = root / server_name
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True, exist_ok=True)
+
+    bname = f"@local/aws-mcp-{server_name}"
+    pkg = {
+        "name": bname,
+        "version": "1.0.0",
+        "private": True,
+        "type": "module",
+        "description": srv.description or f"MCP Server: {server_name}",
+        "keywords": ["dsh-plugin", "mcp"],
+        "exports": {"./cordis.patch.yml": "./cordis.patch.yml", "./package.json": "./package.json"},
+        "files": ["cordis.patch.yml", "README.md"],
+        "dsh": {"bundle": {"patch": "./cordis.patch.yml"}},
+    }
+    (d / "package.json").write_text(json.dumps(pkg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    cfg: dict = {"serverName": server_name}
+    if srv.transport in ("http", "sse"):
+        cfg["transport"] = "streamable-http"
+        cfg["url"] = srv.endpoint
+        if srv.headers_json:
+            cfg["headers"] = srv.headers_json
+    else:
+        parts = shlex.split(srv.command or "") if srv.command else []
+        cfg["transport"] = "stdio"
+        cfg["command"] = parts[0] if parts else ""
+        if len(parts) > 1:
+            cfg["args"] = parts[1:]
+        if srv.env_json:
+            cfg["env"] = srv.env_json
+
+    patch_obj = [{"insert": [{"id": f"mcp-{server_name}", "name": "@deepseek-ai/dsh-mcp-client", "config": cfg}]}]
+    (d / "cordis.patch.yml").write_text(yaml.safe_dump(patch_obj, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    (d / "README.md").write_text(
+        f"# MCP: {server_name}\n\n{srv.description or ''}\n\n传输方式：`{cfg['transport']}`\n",
+        encoding="utf-8",
+    )
+    out = {"type": "mcp-bundle", "server_name": server_name, "bundle": bname, "path": str(d)}
+    if sync_dsh_home and dsh_home().exists():
+        dest = dsh_home() / "plugins" / "@local" / f"aws-mcp-{server_name}"
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(d, dest)
+        out["dsh_home_path"] = str(dest)
+    return out
 
 
 def export_all_to_dsh(db: Session, target_root: Path | None = None) -> dict:

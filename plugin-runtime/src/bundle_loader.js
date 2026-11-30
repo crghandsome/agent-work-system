@@ -65,10 +65,11 @@ function isEmptyStubEntry(entryPath) {
       .readFileSync(entryPath, 'utf-8')
       .replace(/\/\/.*$/gm, '')
       .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/export\s*\{[^}]*\}\s*;?/g, '')
       .trim();
     if (!code) return true;
-    // DSH UI-only decoration bundles ship a no-op `export function apply() {}`
-    return /^export\s+(?:async\s+)?function\s+apply\s*\([^)]*\)\s*\{\s*\}$/.test(code);
+    // DSH UI-only decoration/theme bundles ship a no-op `apply() {}`
+    return /^(?:export\s+)?(?:async\s+)?function\s+apply\s*\([^)]*\)\s*\{\s*\}$/.test(code);
   } catch {
     return false;
   }

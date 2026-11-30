@@ -3,10 +3,12 @@ import http from 'node:http';
 import path from 'node:path';
 import { runWaterfall } from './cordis_kernel.js';
 import { clearMountCache, inspectBundleDir, mountAgentPlugins } from './bundle_loader.js';
+import { installBundle, scanDshHome } from './installer.js';
 
 const PORT = Number(process.env.PORT || 8095);
 const PLUGINS_DIR = path.resolve(process.env.PLUGINS_DIR || '/srv/data/artifacts/plugins');
 const STORAGE_DIR = path.resolve(process.env.STORAGE_DIR || '/srv/data/artifacts/plugin-storage');
+const DSH_HOME = path.resolve(process.env.DSH_HOME || '/dsh-home');
 
 fs.mkdirSync(PLUGINS_DIR, { recursive: true });
 fs.mkdirSync(STORAGE_DIR, { recursive: true });
@@ -62,7 +64,7 @@ function listAllBundles() {
   if (!fs.existsSync(PLUGINS_DIR)) return [];
   const out = [];
   for (const entry of fs.readdirSync(PLUGINS_DIR, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
     const dir = path.join(PLUGINS_DIR, entry.name);
     try {
       out.push(inspectBundleDir(dir));
@@ -296,6 +298,28 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { bundles: listAllBundles() });
     }
 
+    if (req.method === 'GET' && url.pathname === '/dsh/installed') {
+      const installedKeys = new Set(listAllBundles().map((b) => b.key));
+      return sendJson(res, 200, {
+        dsh_home: DSH_HOME,
+        exists: fs.existsSync(DSH_HOME),
+        bundles: scanDshHome(DSH_HOME, installedKeys),
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/bundles/install') {
+      const body = await readJsonBody(req);
+      const resDesc = await installBundle({
+        pluginsDir: PLUGINS_DIR,
+        dshHomeDir: DSH_HOME,
+        source_type: body.source_type,
+        target: body.target,
+        key_override: body.key_override || '',
+        overwrite: Boolean(body.overwrite),
+      });
+      return sendJson(res, 200, resDesc);
+    }
+
     if (req.method === 'POST' && url.pathname === '/bundles/inspect') {
       const body = await readJsonBody(req);
       if (!body.dir) return sendJson(res, 422, { error: 'dir is required' });
@@ -356,7 +380,8 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 404, { error: 'Not Found' });
   } catch (err) {
     console.error('[plugin-runtime] error:', err);
-    return sendJson(res, 500, { error: err?.message || String(err) });
+    const code = Number(err?.statusCode) || 500;
+    return sendJson(res, code, { error: err?.message || String(err) });
   }
 });
 
