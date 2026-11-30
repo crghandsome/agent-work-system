@@ -765,10 +765,18 @@ th { color:var(--dim); font-weight:600; font-size:11.5px; letter-spacing:.04em; 
 .pl-card:hover { border-color:var(--acc); transform:translateY(-2px); box-shadow:var(--shadow-lg); }
 .pl-card.off { opacity:.6; }
 .pl-head { display:flex; align-items:center; gap:8px; }
+.pl-ic { width:26px; height:26px; border-radius:7px; flex-shrink:0; object-fit:cover; background:var(--panel2); border:1px solid var(--line); }
+.pl-ic-svg { width:26px; height:26px; border-radius:7px; flex-shrink:0; display:flex; align-items:center; justify-content:center; background:var(--acc-soft); color:var(--acc); font-size:12px; font-weight:700; }
 .pl-head .pn { font-weight:650; font-size:14px; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .pl-desc { font-size:12.5px; color:var(--fg2); line-height:1.55; min-height:38px; }
 .pl-meta { display:flex; gap:6px; flex-wrap:wrap; font-size:11px; }
-.pl-foot { display:flex; align-items:center; gap:6px; padding-top:10px; border-top:1px solid var(--line); }
+.pl-foot { display:flex; align-items:center; gap:4px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--line); }
+.dsh-list { max-height:380px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-top:10px; }
+.dsh-row { display:flex; align-items:center; gap:10px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--bg2); }
+.dsh-row:hover { border-color:var(--acc); }
+.dsh-row .dr-body { flex:1; min-width:0; }
+.dsh-row .dr-title { font-size:13px; font-weight:600; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.dsh-row .dr-desc { font-size:11.5px; color:var(--dim); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* 开关 */
 .switch { width:36px; height:20px; border-radius:20px; border:none; background:var(--line-strong); position:relative; cursor:pointer; transition:background-color .2s var(--ease-out), box-shadow .2s; flex-shrink:0; }
 .switch::after { content:''; position:absolute; top:2.5px; left:2.5px; width:15px; height:15px; border-radius:50%; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.3); transition:transform .22s var(--ease-spring); }
@@ -1012,11 +1020,12 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = () => showView
 function goto(p) { showView(p); }
 
 /* ── 自定义弹框：返回 Promise ── */
-function modal({ title, message = '', input = false, defaultValue = '', confirmText = '确定', cancelText = '取消', danger = false, html = '', collect = null }) {
+function modal({ title, message = '', input = false, defaultValue = '', confirmText = '确定', cancelText = '取消', danger = false, html = '', collect = null, width = '' }) {
   return new Promise(resolve => {
     const mask = document.createElement('div');
     mask.className = 'modal-mask';
-    mask.innerHTML = `<div class="modal" ${html ? 'style="width:560px"' : ''}>
+    const boxStyle = width ? `style="width:${width}"` : (html ? 'style="width:560px"' : '');
+    mask.innerHTML = `<div class="modal" ${boxStyle}>
       <div class="mt">${esc(title)}</div>
       ${html ? `<div class="md" style="max-height:70vh;overflow-y:auto">${html}</div>` : (message ? `<div class="md">${esc(message)}</div>` : '')}
       ${input ? `<input id="modal-input" value="${esc(defaultValue)}" placeholder="请输入">` : ''}
@@ -2036,31 +2045,51 @@ skills: async () => {
 plugins: async () => {
   page.innerHTML = `
     <h2 class="vtitle">插件市场</h2>
-    <div class="vsub">组装 Agent 的运行时能力单元。可安装、停用、修改与卸载插件</div>
+    <div class="vsub">与 DeepSeek Harness (DSH) 双向兼容：遵循 Cordis Bundle 标准，DSH 插件可导入运行，本平台插件亦可导出给 DSH</div>
     <div class="card" style="margin-bottom:16px">
-      <div class="t">设计自己的插件</div>
-      <div class="d">插件本质是「清单 + 配置」：用 plugin.json 声明扩展点与行为，无需写代码即可让插件在 Agent 运行时生效。</div>
+      <div class="t">DSH 双向兼容插件中心 <span class="tag ok">Node 22 Cordis Runtime</span></div>
+      <div class="d">标准插件包含 <code>package.json</code> + <code>cordis.patch.yml</code> + <code>index.js</code>（<code>apply(ctx, config)</code>），支持注入提示词、动态工具（<code>ctx.tools.register</code>）、四阶段钩子与持久化存储（<code>ctx.storage</code>）。</div>
       <div class="row" style="margin-top:12px">
-        <button class="act" onclick="plDesignGuide()">查看设计指南</button>
+        <button class="act" onclick="plOpenDshImport()">从本机 DSH 导入</button>
+        <button class="ghost" onclick="plCreateCordisModal()">新建 Cordis 代码插件</button>
+        <button class="ghost" onclick="plDesignGuide()">查看设计指南</button>
       </div>
       <div id="pl-guide"></div>
     </div>
     <div class="card" style="margin-bottom:16px">
-      <div class="t">安装插件</div>
+      <div class="t">多渠道接入插件</div>
       <div class="grid2" style="margin-top:8px">
         <div>
-          <label class="f">从市场或 GitHub 安装（按 key 安装）</label>
+          <label class="f">快速新建 / 按 key 接入</label>
           <div class="row">
             <input id="pl-key" placeholder="插件 key，如 my-plugin" style="flex:1">
-            <input id="pl-url" placeholder="GitHub 地址（可选）" style="flex:1">
+            <input id="pl-url" placeholder="来源说明/仓库（可选）" style="flex:1">
             <button class="act" onclick="plInstall()">安装</button>
           </div>
         </div>
         <div>
-          <label class="f">从本地目录安装（含 plugin.json / package.json）</label>
+          <label class="f">从 GitHub / npm / .tgz URL 远程拉取</label>
+          <div class="row">
+            <input id="pl-remote-spec" placeholder="github:owner/repo 或 @scope/pkg 或 https://..." style="flex:1">
+            <button class="ghost" onclick="plInstallRemote()">远程拉取</button>
+          </div>
+        </div>
+      </div>
+      <div class="grid2" style="margin-top:4px">
+        <div>
+          <label class="f">上传 DSH 插件包（.tgz / .tar.gz / .zip）</label>
+          <div class="row">
+            <input type="file" id="pl-upload-file" accept=".tgz,.tar.gz,.zip" style="display:none">
+            <button class="ghost" onclick="document.querySelector('#pl-upload-file').click()">选择包文件</button>
+            <span id="pl-upload-name" class="dim" style="font-size:12px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未选择 .tgz / .zip 文件</span>
+            <button class="ghost" onclick="plInstallUpload()">上传包</button>
+          </div>
+        </div>
+        <div>
+          <label class="f">从本地目录导入（含 package.json / plugin.json）</label>
           <div class="row">
             <input id="pl-dir" placeholder="插件目录绝对路径" style="flex:1">
-            <button class="act" onclick="plInstallLocal()">安装</button>
+            <button class="ghost" onclick="plInstallLocal()">本地目录导入</button>
           </div>
         </div>
       </div>
@@ -2073,8 +2102,16 @@ plugins: async () => {
     const el = $(sel);
     if (el) el.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); plInstall(); } };
   });
+  const plr = $('#pl-remote-spec');
+  if (plr) plr.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); plInstallRemote(); } };
   const pld = $('#pl-dir');
   if (pld) pld.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); plInstallLocal(); } };
+  const plu = $('#pl-upload-file');
+  if (plu) plu.onchange = () => {
+    const f = plu.files?.[0];
+    const lbl = $('#pl-upload-name');
+    if (lbl) lbl.textContent = f ? f.name : '未选择 .tgz / .zip 文件';
+  };
 },
 
 
@@ -2482,6 +2519,7 @@ async function mcpLoad() {
           </details>
           <div class="ag-actions">
             <button class="pl-act" onclick="mcpRefresh('${s.id}', this)">刷新工具</button>
+            <button class="pl-act" title="导出为 DSH 纯配置 MCP Bundle" onclick="dshExportMcp('${esc(s.name)}')">导出 DSH</button>
             <button class="pl-act del" onclick="mcpDelete('${s.id}','${esc(s.name)}')">删除</button>
           </div>
         </div>`).join('')}</div></div>`).join('');
@@ -2909,10 +2947,17 @@ window.skUpload = async () => {
 };
 
 
-/* ── 插件市场：管理（安装/启停/修改/卸载）── */
-const PL_LABELS = {MemoryProvider:'记忆', ChunkingStrategy:'RAG分块', IntentRecognizer:'意图识别',
-                   ContextCompressor:'上下文压缩', WorkflowNode:'工作流节点'};
+/* ── 插件市场：管理（DSH 双向兼容：导入/源码/修改/打包导出/卸载）── */
+const PL_LABELS = {
+  ToolProvider:'DSH 工具', HostPlugin:'DSH Host', ClientUI:'DSH 客户端UI',
+  MemoryProvider:'记忆', ChunkingStrategy:'RAG分块', IntentRecognizer:'意图识别',
+  ContextCompressor:'上下文压缩', WorkflowNode:'工作流节点',
+};
 const PL_SEM = {single:['单槽位','acc'], pipeline:['管道','warn'], graph:['图引用','']};
+const PL_SRC_LABELS = {
+  builtin:'内置', market:'市场', github:'GitHub', npm:'npm',
+  local:'本地', dsh_home:'本机 DSH', upload:'上传包', agent_dialog:'对话生成',
+};
 let PLUGINS = [];
 let PLUGIN_CAT = '全部';
 
@@ -2943,10 +2988,19 @@ function renderPlugins() {
   if (!list.length) { box.innerHTML = '<div class="empty">暂无插件</div>'; return; }
   box.innerHTML = list.map(p => {
     const [sl, sc] = PL_SEM[p.slot_semantics] || [p.slot_semantics, ''];
-    const src = {builtin:'内置', market:'市场', github:'GitHub', local:'本地'}[p.source] || p.source;
-    const cfgCount = Object.keys(p.config_schema || {}).length;
+    const src = PL_SRC_LABELS[p.source] || p.source;
+    const tools = Array.isArray(p.dsh_tools) ? p.dsh_tools : [];
+    const mcps = Array.isArray(p.mcp_servers) ? p.mcp_servers : [];
+    const iconHtml = p.has_icon
+      ? `<img class="pl-ic" src="/plugins/${encodeURIComponent(p.key)}/icon" alt="" onerror="this.style.display='none'">`
+      : `<span class="pl-ic-svg">${esc((p.name || p.key || '?').slice(0, 1).toUpperCase())}</span>`;
+    let kindTag = `<span class="tag ok">DSH 兼容</span>`;
+    if (p.dsh_kind === 'ui-only') kindTag = `<span class="tag warn" title="仅在 DSH 桌面/Web 客户端界面生效，不注入后端 Agent 逻辑">仅限 DSH UI</span>`;
+    else if (p.dsh_kind === 'mcp-bundle') kindTag = `<span class="tag ok" title="已接入 MCP: ${esc(mcps.join(', '))}">DSH MCP${mcps.length ? ' · ' + mcps.length : ''}</span>`;
+    const toolTag = tools.length ? `<span class="tag acc" title="暴露工具: ${esc(tools.join(', '))}">工具 · ${tools.length}</span>` : '';
     return `<div class="pl-card ${p.enabled ? '' : 'off'}" data-key="${esc(p.key)}">
       <div class="pl-head">
+        ${iconHtml}
         <span class="pn" title="${esc(p.key)}">${esc(p.name)}</span>
         <button class="switch ${p.enabled ? 'on' : ''}" title="${p.enabled ? '停用' : '启用'}"
           onclick="plToggle('${esc(p.key)}', ${!p.enabled})"></button>
@@ -2957,19 +3011,30 @@ function renderPlugins() {
         <span class="tag ${sc}">${sl}</span>
         <span class="tag">${esc(src)}</span>
         <span class="tag">v${esc(p.version)}</span>
+        ${kindTag}
+        ${toolTag}
       </div>
       <div class="pl-desc" style="min-height:0;font-size:11px;color:var(--dim)" title="key 是插件的唯一标识，程序用它引用插件；上面的名称才是显示名">
-        key: ${esc(p.key)}（唯一标识）
+        key: ${esc(p.key)}${tools.length ? ' · ' + esc(tools.slice(0, 3).join(', ')) + (tools.length > 3 ? '…' : '') : ''}
       </div>
       <div class="pl-foot">
-        <button class="pl-act" onclick="plDetail('${esc(p.key)}')">详情/机制</button>
+        <button class="pl-act" onclick="plDetail('${esc(p.key)}')">详情/源码</button>
         <button class="pl-act" onclick="plEdit('${esc(p.key)}')">修改</button>
-        <button class="pl-act" title="导出为 DSH bundle" onclick="dshExportPlugin('${esc(p.key)}')">导出 DSH</button>
+        <button class="pl-act" title="打包下载标准 DSH .tgz 插件包" onclick="plDownloadTgz('${esc(p.key)}')">下载 .tgz</button>
+        <button class="pl-act" title="导出为 DSH bundle 并同步到 DSH_HOME" onclick="dshExportPlugin('${esc(p.key)}')">导出 DSH</button>
         <button class="pl-act del" style="margin-left:auto" onclick="plUninstall('${esc(p.key)}')">卸载</button>
       </div>
     </div>`;
   }).join('');
 }
+window.plDownloadTgz = (key) => {
+  const a = document.createElement('a');
+  a.href = `/plugins/${encodeURIComponent(key)}/bundle.tgz`;
+  a.download = `aws-${key}.tgz`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+};
 window.plToggle = async (key, enabled) => {
   try { await api(`/plugins/${key}/enabled`, {method:'PUT', headers:{'content-type':'application/json'}, body: JSON.stringify({enabled})}); await refreshPlugins(); }
   catch (e) { toast(e.message, '操作失败'); }
@@ -2982,41 +3047,79 @@ window.plUninstall = async (key) => {
 window.plDetail = async (key) => {
   const p = PLUGINS.find(x => x.key === key);
   if (!p) return;
-  let behaviors = {};
-  try { behaviors = await api('/plugins/behaviors'); } catch (e) {}
+  const [behaviors, detail] = await Promise.all([
+    api('/plugins/behaviors').catch(() => ({})),
+    api(`/plugins/${encodeURIComponent(key)}/detail`).catch(() => ({})),
+  ]);
+  const tools = Array.isArray(p.dsh_tools) ? p.dsh_tools : [];
+  const mcps = Array.isArray(p.mcp_servers) ? p.mcp_servers : [];
   await modal({
-    title: p.name, confirmText: '关闭', cancelText: '',
+    title: p.name, confirmText: '关闭', cancelText: '', width: '680px',
     html: `
       <div class="d" style="margin-bottom:8px">${esc(p.description || '暂无说明')}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
         <span class="tag acc">${esc(PL_LABELS[p.extension_point]||p.extension_point)}</span>
-        <span class="tag">${esc(p.source)}</span><span class="tag">v${esc(p.version)}</span>
+        <span class="tag">${esc(PL_SRC_LABELS[p.source]||p.source)}</span>
+        <span class="tag">v${esc(p.version)}</span>
+        <span class="tag ok">${esc(p.dsh_kind || 'host')}</span>
+        ${tools.map(t => `<span class="tag acc">工具: ${esc(t)}</span>`).join('')}
+        ${mcps.map(m => `<span class="tag ok">MCP: ${esc(m)}</span>`).join('')}
       </div>
-      <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">运行机制（如何驱动 LLM）</div>
-      <div class="d" style="line-height:1.7">${esc(p.mechanism || '该插件按 Runtime 标准步骤执行，暂无机制说明。')}</div>
-      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">标识说明</div>
-      <div class="d">key 是插件的唯一标识（程序用它引用），不是显示名称。名称才是给人看的。</div>
+      <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">运行机制（如何驱动 LLM / Cordis 运行时）</div>
+      <div class="d" style="line-height:1.7">${esc(p.mechanism || '该插件按 DSH Cordis 标准运行。')}</div>
       <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">当前 config</div>
-      <pre style="max-height:130px">${esc(JSON.stringify(p.config || {}, null, 2))}</pre>
-      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">可用的配置驱动行为</div>
-      ${Object.entries(behaviors).map(([b, d]) => `<div class="d" style="font-size:12px"><b>${esc(b)}</b>：${esc(d)}</div>`).join('')}`,
+      <pre style="max-height:140px">${esc(JSON.stringify(p.config || {}, null, 2))}</pre>
+      ${detail.index_js ? `<details open style="margin-top:10px"><summary style="font-size:12.5px;font-weight:600;cursor:pointer">Cordis 入口源码（index.js）</summary><pre style="max-height:220px;margin-top:6px">${esc(detail.index_js)}</pre></details>` : ''}
+      ${detail.patch_yml ? `<details style="margin-top:8px"><summary style="font-size:12.5px;font-weight:600;cursor:pointer">Cordis 配置补丁（cordis.patch.yml）</summary><pre style="max-height:150px;margin-top:6px">${esc(detail.patch_yml)}</pre></details>` : ''}
+      ${detail.markdown ? `<details style="margin-top:8px"><summary style="font-size:12.5px;font-weight:600;cursor:pointer">说明文档（README.md）</summary><pre style="max-height:180px;margin-top:6px">${esc(detail.markdown)}</pre></details>` : ''}
+      <details style="margin-top:8px"><summary style="font-size:12.5px;font-weight:600;cursor:pointer">可用的配置驱动 behavior</summary>
+        <div style="margin-top:6px">${Object.entries(behaviors).map(([b, d]) => `<div class="d" style="font-size:12px"><b>${esc(b)}</b>：${esc(d)}</div>`).join('')}</div>
+      </details>`,
   });
 };
 window.plEdit = async (key) => {
   const p = PLUGINS.find(x => x.key === key);
   if (!p) return;
+  const detail = await api(`/plugins/${encodeURIComponent(key)}/detail`).catch(() => ({}));
+  const origJs = detail.index_js || '';
+  const pubCfg = {...(p.config || {})};
+  delete pubCfg._dsh_kind; delete pubCfg._dsh_tools; delete pubCfg._mcp_servers;
   const r = await modal({
-    title:'修改插件', confirmText:'保存', cancelText:'取消',
-    collect: {name:'#pl-e-name', description:'#pl-e-desc', mechanism:'#pl-e-mech'},
+    title:'修改插件（支持实时改 config 与 Cordis 源码）', confirmText:'保存并校验', cancelText:'取消', width:'680px',
+    collect: {name:'#pl-e-name', description:'#pl-e-desc', mechanism:'#pl-e-mech', cfg:'#pl-e-cfg', index_js:'#pl-e-js'},
     html: `<div class="d" style="margin-bottom:8px">插件 ${esc(key)}（唯一标识，不可修改）</div>
       <label class="f">显示名称</label><input id="pl-e-name" value="${esc(p.name)}">
-      <label class="f">功能简介（能做什么）</label><textarea id="pl-e-desc">${esc(p.description)}</textarea>
-      <label class="f">运行机制（如何驱动 LLM）</label><textarea id="pl-e-mech" style="min-height:120px">${esc(p.mechanism)}</textarea>`,
+      <label class="f">功能简介（能做什么）</label><textarea id="pl-e-desc" style="min-height:60px">${esc(p.description)}</textarea>
+      <label class="f">运行机制（如何驱动 LLM）</label><textarea id="pl-e-mech" style="min-height:70px">${esc(p.mechanism)}</textarea>
+      <details style="margin-top:10px"><summary style="font-size:12.5px;font-weight:600;cursor:pointer">默认参数 config（JSON）</summary>
+        <textarea id="pl-e-cfg" style="min-height:110px;font-family:monospace;font-size:12px;margin-top:6px">${esc(JSON.stringify(pubCfg, null, 2))}</textarea>
+      </details>
+      <details style="margin-top:8px"><summary style="font-size:12.5px;font-weight:600;cursor:pointer">Cordis 源码 index.js（保存后立即经 Node 运行时热重载校验）</summary>
+        <textarea id="pl-e-js" style="min-height:200px;font-family:monospace;font-size:12px;margin-top:6px">${esc(origJs)}</textarea>
+      </details>`,
   });
   if (!r) return;
-  try { await api(`/plugins/${key}`, {method:'PUT', headers:{'content-type':'application/json'},
-      body: JSON.stringify({name:r.name, description:r.description, mechanism:r.mechanism})}); await refreshPlugins(); }
-  catch (e) { toast(e.message, '保存失败'); }
+  let parsedCfg = undefined;
+  try {
+    const rawCfg = (r.cfg || '').trim();
+    if (rawCfg) {
+      parsedCfg = JSON.parse(rawCfg);
+      if (typeof parsedCfg !== 'object' || Array.isArray(parsedCfg) || parsedCfg === null) throw new Error('config 必须是 JSON 对象');
+    }
+  } catch (e) { toast('config JSON 格式错误：' + e.message, '保存失败'); return; }
+
+  const payload = {name: r.name, description: r.description, mechanism: r.mechanism};
+  if (parsedCfg !== undefined) payload.config = parsedCfg;
+  const nextJs = (r.index_js || '').trim();
+  if (nextJs && nextJs !== origJs.trim()) payload.index_js = r.index_js;
+
+  try {
+    const res = await api(`/plugins/${encodeURIComponent(key)}`, {method:'PUT', headers:{'content-type':'application/json'}, body: JSON.stringify(payload)});
+    await refreshPlugins();
+    if (payload.index_js) {
+      toastQuick(`源码校验通过并已热重载${(res.dsh_tools||[]).length ? '（工具: ' + res.dsh_tools.join(', ') + '）' : ''}`, true);
+    }
+  } catch (e) { toast(e.message, '保存失败'); }
 };
 /* ── DSH 导出 ── */
 window.dshExportSkill = async (name) => {
@@ -3027,36 +3130,220 @@ window.dshExportSkill = async (name) => {
 };
 window.dshExportPlugin = async (key) => {
   try {
-    const r = await api(`/dsh/export/plugins/${key}`, {method:'POST'});
-    toast(`已导出为 DSH bundle：${r.bundle}（路径 ${r.path}）`, '导出成功');
+    const r = await api(`/dsh/export/plugins/${encodeURIComponent(key)}?sync_dsh_home=true`, {method:'POST'});
+    toast(`已导出为 DSH bundle：${r.bundle}（路径 ${r.path}${r.dsh_home_path ? '；已同步至 DSH: ' + r.dsh_home_path : ''}）`, '导出成功');
   } catch (e) { toast(e.message, '导出失败'); }
+};
+window.dshExportMcp = async (name) => {
+  try {
+    const r = await api(`/dsh/export/mcp/${encodeURIComponent(name)}?sync_dsh_home=true`, {method:'POST'});
+    toast(`已导出 DSH MCP Bundle：${r.bundle}（路径 ${r.path}${r.dsh_home_path ? '；已同步至 DSH: ' + r.dsh_home_path : ''}）`, '导出成功');
+  } catch (e) { toast(e.message, '导出失败'); }
+};
+
+window.plOpenDshImport = async () => {
+  toastQuick('正在扫描本机 DSH_HOME 插件…', true, 1800);
+  let data;
+  try { data = await api('/dsh/installed'); }
+  catch (e) { toast(e.message, '扫描本机 DSH 失败'); return; }
+  const bundles = data.bundles || [];
+  window.__dshImportBundles = bundles;
+
+  const pm = modal({
+    title: `从本机 DSH 一键导入（共发现 ${bundles.length} 个 Bundle）`,
+    confirmText: '关闭', cancelText: '', width: '740px',
+    html: `<div class="d" style="font-size:12px">扫描目录：<code>${esc(data.dsh_home || '未配置')}</code>。Host 与 MCP Bundle 可在本平台直接运行；纯 UI 插件会标记为仅限 DSH 客户端。</div>
+      <div class="row" style="margin-top:10px;margin-bottom:4px">
+        <input id="dsh-imp-q" placeholder="搜索插件名、包名或说明…" style="flex:1">
+        <select id="dsh-imp-kind">
+          <option value="">全部类型 (${bundles.length})</option>
+          <option value="host">Host 能力 (${bundles.filter(b=>b.kind==='host').length})</option>
+          <option value="mcp-bundle">MCP 配置包 (${bundles.filter(b=>b.kind==='mcp-bundle').length})</option>
+          <option value="ui-only">仅 DSH UI (${bundles.filter(b=>b.kind==='ui-only').length})</option>
+        </select>
+      </div>
+      <div class="dsh-list" id="dsh-imp-list"></div>
+      <div id="dsh-imp-msg"></div>`,
+  });
+
+  const renderRows = () => {
+    const q = ($('#dsh-imp-q')?.value || '').toLowerCase();
+    const kf = $('#dsh-imp-kind')?.value || '';
+    const listBox = $('#dsh-imp-list');
+    if (!listBox) return;
+    const filtered = bundles.filter(b => {
+      if (kf && b.kind !== kf) return false;
+      if (!q) return true;
+      return `${b.key} ${b.title} ${b.package_name} ${b.description}`.toLowerCase().includes(q);
+    });
+    if (!filtered.length) {
+      listBox.innerHTML = '<div class="empty" style="padding:24px">无匹配的 DSH 插件</div>';
+      return;
+    }
+    const installedKeys = new Set(PLUGINS.map(x => x.key));
+    listBox.innerHTML = filtered.map((b, idx) => {
+      const realIdx = bundles.indexOf(b);
+      const exists = installedKeys.has(b.key);
+      const kBadge = b.kind === 'host' ? '<span class="tag ok">Host</span>'
+        : b.kind === 'mcp-bundle' ? '<span class="tag acc">MCP</span>'
+        : '<span class="tag warn">仅 DSH UI</span>';
+      return `<div class="dsh-row">
+        <div class="dr-body">
+          <div class="dr-title">${esc(b.title || b.key)} ${kBadge} <span class="tag">v${esc(b.version || '1.0.0')}</span> <span class="dim" style="font-size:11px">${esc(b.package_name || b.key)}</span></div>
+          <div class="dr-desc" title="${esc(b.description || '')}">${esc(b.description || '无说明')}</div>
+        </div>
+        <button class="${exists ? 'ghost' : 'act'}" style="padding:6px 12px;font-size:12px;flex-shrink:0"
+          onclick="plImportDshOne(${realIdx}, ${exists}, this)">${exists ? '覆盖更新' : '导入'}</button>
+      </div>`;
+    }).join('');
+  };
+
+  const qi = $('#dsh-imp-q'), ks = $('#dsh-imp-kind');
+  if (qi) qi.oninput = renderRows;
+  if (ks) ks.onchange = renderRows;
+  renderRows();
+  await pm;
+};
+
+window.plImportDshOne = async (idx, overwrite, btn) => {
+  const b = (window.__dshImportBundles || [])[idx];
+  if (!b) return;
+  const oldTxt = btn.textContent;
+  btn.disabled = true; btn.textContent = '导入中…';
+  try {
+    const res = await api('/plugins/install-dsh', {
+      method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify({target: b.package_name || b.dir, overwrite: Boolean(overwrite)}),
+    });
+    btn.textContent = '✓ 已导入';
+    const info = res.install_info || {};
+    const extra = [
+      info.dsh_tools?.length ? `发现工具: ${info.dsh_tools.join(', ')}` : '',
+      info.mcp_servers?.length ? `已接入 MCP: ${info.mcp_servers.join(', ')}` : '',
+      info.dep_warning ? `依赖提示: ${info.dep_warning}` : '',
+    ].filter(Boolean).join('；');
+    const mb = $('#dsh-imp-msg');
+    if (mb) mb.innerHTML = msg(true, `已导入「${res.name}」（key: ${res.key}）${extra ? ' — ' + extra : ''}`);
+    await refreshPlugins();
+  } catch (e) {
+    btn.disabled = false; btn.textContent = oldTxt;
+    const mb = $('#dsh-imp-msg');
+    if (mb) mb.innerHTML = msg(false, e.message);
+  }
+};
+
+const CORDIS_TPL_TOOL = [
+  "export const inject = ['tools', 'system-prompt'];",
+  "",
+  "export function apply(ctx, config) {",
+  "  const prefix = String(config?.prefix || 'hello');",
+  "  ctx.effect(() => {",
+  "    const dispTool = ctx.tools.register({",
+  "      name: 'custom_echo_tool',",
+  "      description: '示例工具：格式化并返回问候语（可修改为你自己的业务逻辑）',",
+  "      parameters: {",
+  "        type: 'object',",
+  "        properties: { text: { type: 'string', description: '输入文本' } },",
+  "        required: ['text'],",
+  "      },",
+  "      async execute(args) {",
+  "        return JSON.stringify({ ok: true, result: `${prefix}: ${args?.text || ''}` });",
+  "      },",
+  "    });",
+  "    return () => dispTool?.();",
+  "  });",
+  "}",
+].join('\n');
+
+const CORDIS_TPL_HOOK = [
+  "export const inject = ['system-prompt'];",
+  "",
+  "export function apply(ctx, config) {",
+  "  ctx.effect(() => {",
+  "    const dispSec = ctx.systemPrompt.section({",
+  "      name: 'custom-hook-rule',",
+  "      order: 8500,",
+  "      text: String(config?.prompt || '请在回答末尾给出简洁的行动清单。'),",
+  "    });",
+  "    const dispPre = ctx.on('agent/pre-step', (state) => {",
+  "      // 可读取 state.user_input 并按需注入 state.injected_system",
+  "      return state;",
+  "    });",
+  "    return () => { dispSec?.(); dispPre?.(); };",
+  "  });",
+  "}",
+].join('\n');
+
+window.plCreateCordisModal = async () => {
+  const pm = modal({
+    title: '新建标准 DSH Cordis 代码插件', confirmText: '创建并校验', cancelText: '取消', width: '740px',
+    collect: {key:'#pl-c-key', name:'#pl-c-name', description:'#pl-c-desc', ep:'#pl-c-ep', cfg:'#pl-c-cfg', index_js:'#pl-c-js'},
+    html: `<div class="d" style="font-size:12px">提交后系统会自动生成完整 DSH Bundle（<code>package.json</code> + <code>cordis.patch.yml</code> + <code>index.js</code> + <code>locale/*.json</code>），并立即放入 Node 22 Cordis 运行时校验与自动探测暴露工具。</div>
+      <div class="grid2" style="margin-top:8px">
+        <div><label class="f">插件 key（小写字母/数字/连字符）</label><input id="pl-c-key" placeholder="my-dsh-tool"></div>
+        <div><label class="f">显示名称</label><input id="pl-c-name" placeholder="我的自定义工具插件"></div>
+      </div>
+      <div class="grid2">
+        <div><label class="f">扩展点</label>
+          <select id="pl-c-ep" style="width:100%">
+            <option value="ToolProvider">ToolProvider（DSH 工具插件）</option>
+            <option value="HostPlugin">HostPlugin（DSH Host 钩子/提示词）</option>
+          </select>
+        </div>
+        <div><label class="f">快速套用模板</label>
+          <div class="row" style="margin:0">
+            <button type="button" class="ghost" style="padding:6px 10px;font-size:12px" id="pl-c-tpl-tool">工具模板</button>
+            <button type="button" class="ghost" style="padding:6px 10px;font-size:12px" id="pl-c-tpl-hook">钩子模板</button>
+          </div>
+        </div>
+      </div>
+      <label class="f">功能简介</label><input id="pl-c-desc" placeholder="这个插件为 Agent 提供什么能力">
+      <label class="f">默认配置 config（JSON）</label>
+      <textarea id="pl-c-cfg" style="min-height:66px;font-family:monospace;font-size:12px">{"prefix": "你好"}</textarea>
+      <label class="f">Cordis 入口代码 index.js（ESM）</label>
+      <textarea id="pl-c-js" style="min-height:220px;font-family:monospace;font-size:12px">${esc(CORDIS_TPL_TOOL)}</textarea>`,
+  });
+  const bt = $('#pl-c-tpl-tool'), bh = $('#pl-c-tpl-hook');
+  if (bt) bt.onclick = () => { $('#pl-c-ep').value = 'ToolProvider'; $('#pl-c-cfg').value = '{"prefix": "你好"}'; $('#pl-c-js').value = CORDIS_TPL_TOOL; };
+  if (bh) bh.onclick = () => { $('#pl-c-ep').value = 'HostPlugin'; $('#pl-c-cfg').value = '{"prompt": "请在回答末尾给出简洁的行动清单。"}'; $('#pl-c-js').value = CORDIS_TPL_HOOK; };
+  const r = await pm;
+  if (!r) return;
+  const key = (r.key || '').trim();
+  if (!key) { toast('请填写插件 key', '创建失败'); return; }
+  let cfg = {};
+  try { cfg = JSON.parse((r.cfg || '{}').trim() || '{}'); }
+  catch (e) { toast('config JSON 格式错误：' + e.message, '创建失败'); return; }
+  try {
+    const created = await api('/plugins/install', {
+      method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        key, name: r.name || key, description: r.description || '',
+        extension_point: r.ep || 'ToolProvider', slot_semantics: 'pipeline',
+        config: cfg, index_js: r.index_js, source: 'market',
+      }),
+    });
+    const tools = created.dsh_tools || [];
+    toastQuick(`插件「${created.name}」创建成功${tools.length ? '（已发现工具: ' + tools.join(', ') + '）' : ''}`, true, 4000);
+    await refreshPlugins();
+  } catch (e) { toast(e.message, '创建失败'); }
 };
 
 window.plDesignGuide = async () => {
   let behaviors = {};
   try { behaviors = await api('/plugins/behaviors'); } catch (e) {}
   await modal({
-    title: '如何设计插件', confirmText: '关闭', cancelText: '',
+    title: 'DSH 双向兼容插件设计指南', confirmText: '关闭', cancelText: '', width: '680px',
     html: `
       <div class="d" style="line-height:1.7">
-        插件由「清单 + 配置」组成，不需要写代码。步骤如下：<br>
-        1. 新建一个目录，写入 <b>plugin.json</b> 清单（示例见下）。<br>
-        2. 把目录路径填到下方「从本地目录安装」，点击安装。<br>
-        3. 在插件卡片上可修改简介、运行机制与配置，启停或卸载。<br>
-        4. 组装 Agent 时勾选它，运行时自动按 behavior 执行。
+        本平台已完整复用 <b>DeepSeek Harness (DSH)</b> 的 Cordis Bundle 插件架构，支持零代码配置型插件与完整 Node 22 ESM 代码型插件：<br>
+        1. 标准目录包含 <b>package.json</b>（含 <code>dsh.bundle.patch</code>）+ <b>cordis.patch.yml</b> + <b>index.js</b>（<code>export function apply(ctx, config)</code>）+ <b>locale/*.json</b> + <b>icon.svg</b>。<br>
+        2. 可直接从本机 DSH 导入、远程拉取 GitHub/npm、上传 <code>.tgz/.zip</code>，或在本平台新建/对话生成插件并下载 <code>.tgz</code> / 同步到 DSH。<br>
+        3. Host 能力支持 <code>ctx.systemPrompt.section()</code>、<code>ctx.tools.register()/restrict()/guard()</code>、<code>ctx.storage</code> 与 4 阶段钩子（<code>agent/pre-step</code>、<code>tools/pre-execute</code>、<code>tools/post-execute</code>、<code>agent/after-llm</code>）。
       </div>
-      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">plugin.json 示例</div>
-      <pre style="max-height:200px">${esc(JSON.stringify({
-        key: 'my-intent-plugin', name: '我的意图插件',
-        description: '根据关键词识别用户意图', extension_point: 'IntentRecognizer',
-        slot_semantics: 'single', version: '1.0.0', author: 'me',
-        config: {behavior: 'intent_keywords', rules: {search: ['查', '找'], chat: []}}
-      }, null, 2))}</pre>
-      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">字段说明</div>
-      <div class="d" style="font-size:12px">key：唯一标识（字母数字连字符），程序引用用；name：显示名称；description：能做什么；extension_point：扩展点（决定装到 Agent 哪个槽位）；mechanism：运行机制说明（可安装后在卡片修改）；config.behavior：驱动行为。</div>
-      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">可用的 behavior</div>
-      ${Object.entries(behaviors).map(([b, d]) => `<div class="d" style="font-size:12px"><b>${esc(b)}</b>：${esc(d)}</div>`).join('')}
-      <div class="d" style="margin-top:12px;font-size:12px;color:var(--dim)">需要更复杂的逻辑时，可在 config 中声明 rules/prompt 等参数，或未来接入代码型插件沙箱。</div>`,
+      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">DSH Host index.js 示例</div>
+      <pre style="max-height:180px">${esc(CORDIS_TPL_TOOL)}</pre>
+      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">配置驱动 behavior（无需手写 JS 即可自动生成可运行 DSH Bundle）</div>
+      ${Object.entries(behaviors).map(([b, d]) => `<div class="d" style="font-size:12px"><b>${esc(b)}</b>：${esc(d)}</div>`).join('')}`,
   });
 };
 window.plInstall = async () => {
@@ -3067,15 +3354,66 @@ window.plInstall = async () => {
   const source = url ? 'github' : 'market';
   const r = await modal({
     title:'安装插件', confirmText:'安装', cancelText:'取消',
-    collect: {name:'#pl-i-name', desc:'#pl-i-desc'},
+    collect: {name:'#pl-i-name', desc:'#pl-i-desc', ep:'#pl-i-ep', beh:'#pl-i-beh'},
     html: `<label class="f">显示名称</label><input id="pl-i-name" value="${esc(key)}">
-      <label class="f">功能简介</label><textarea id="pl-i-desc" placeholder="这个插件能做什么"></textarea>`,
+      <label class="f">功能简介</label><textarea id="pl-i-desc" placeholder="这个插件能做什么"></textarea>
+      <div class="grid2">
+        <div><label class="f">扩展点</label><select id="pl-i-ep" style="width:100%">
+          <option value="WorkflowNode">WorkflowNode（通用工作流）</option>
+          <option value="HostPlugin">HostPlugin（DSH Host 钩子/提示词）</option>
+          <option value="IntentRecognizer">IntentRecognizer（意图识别）</option>
+          <option value="MemoryProvider">MemoryProvider（记忆）</option>
+          <option value="ContextCompressor">ContextCompressor（上下文压缩）</option>
+        </select></div>
+        <div><label class="f">默认运行行为</label><select id="pl-i-beh" style="width:100%">
+          <option value="inject_system">inject_system（注入提示词）</option>
+          <option value="passthrough">passthrough（透传）</option>
+          <option value="content_filter">content_filter（敏感词/脱敏）</option>
+          <option value="http_webhook">http_webhook（外部 Webhook）</option>
+        </select></div>
+      </div>`,
   });
   if (!r) return;
   try {
     await api('/plugins/install', {method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({key, name:r.name, description:r.desc, source, source_url:url})});
+      body: JSON.stringify({key, name:r.name, description:r.desc, extension_point:r.ep || 'WorkflowNode',
+        config: r.beh ? {behavior: r.beh} : {}, source, source_url:url})});
     if (box) box.innerHTML = msg(true, `已安装插件 ${key}`);
+    await refreshPlugins();
+  } catch (e) { if (box) box.innerHTML = msg(false, e.message); }
+};
+window.plInstallRemote = async () => {
+  const spec = document.querySelector('#pl-remote-spec')?.value.trim();
+  const box = document.querySelector('#pl-install-msg');
+  if (!spec) { if (box) box.innerHTML = msg(false, '请填写 GitHub 地址、npm 包名或 .tgz URL'); return; }
+  if (box) box.innerHTML = loading('正在远程拉取并安装依赖、探测插件能力…');
+  try {
+    const r = await api('/plugins/install-remote', {method:'POST', headers:{'content-type':'application/json'},
+      body: JSON.stringify({spec})});
+    const info = r.install_info || {};
+    const extra = info.dsh_tools?.length ? `（工具: ${info.dsh_tools.join(', ')}）`
+      : info.mcp_servers?.length ? `（MCP: ${info.mcp_servers.join(', ')}）` : '';
+    if (box) box.innerHTML = msg(true, `已远程安装「${r.name}」key=${r.key}${extra}`);
+    await refreshPlugins();
+  } catch (e) { if (box) box.innerHTML = msg(false, e.message); }
+};
+window.plInstallUpload = async () => {
+  const f = document.querySelector('#pl-upload-file')?.files?.[0];
+  const box = document.querySelector('#pl-install-msg');
+  if (!f) { if (box) box.innerHTML = msg(false, '请先选择 .tgz / .tar.gz / .zip 插件包'); return; }
+  if (box) box.innerHTML = loading(`正在解压并安装 ${f.name}…`);
+  try {
+    const fd = new FormData();
+    fd.append('file', f);
+    const resp = await fetch('/plugins/install-upload', {method:'POST', body: fd});
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(body.detail || resp.statusText);
+    const info = body.install_info || {};
+    const extra = info.dsh_tools?.length ? `（工具: ${info.dsh_tools.join(', ')}）`
+      : info.mcp_servers?.length ? `（MCP: ${info.mcp_servers.join(', ')}）` : '';
+    if (box) box.innerHTML = msg(true, `已上传安装「${body.name}」key=${body.key}${extra}`);
+    $('#pl-upload-file').value = '';
+    if ($('#pl-upload-name')) $('#pl-upload-name').textContent = '未选择 .tgz / .zip 文件';
     await refreshPlugins();
   } catch (e) { if (box) box.innerHTML = msg(false, e.message); }
 };
@@ -3083,10 +3421,13 @@ window.plInstallLocal = async () => {
   const directory = document.querySelector('#pl-dir')?.value.trim();
   const box = document.querySelector('#pl-install-msg');
   if (!directory) { if (box) box.innerHTML = msg(false, '请填写插件目录'); return; }
+  if (box) box.innerHTML = loading('正在复制目录并解析 DSH Bundle…');
   try {
-    await api('/plugins/install-local', {method:'POST', headers:{'content-type':'application/json'},
+    const r = await api('/plugins/install-local', {method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({directory})});
-    if (box) box.innerHTML = msg(true, '已从本地目录安装插件');
+    const info = r.install_info || {};
+    const extra = info.dsh_tools?.length ? `（工具: ${info.dsh_tools.join(', ')}）` : '';
+    if (box) box.innerHTML = msg(true, `已从本地目录安装「${r.name || r.key}」${extra}`);
     await refreshPlugins();
   } catch (e) { if (box) box.innerHTML = msg(false, e.message); }
 };
@@ -3097,8 +3438,12 @@ let AG_EDIT_ID = null;       // 非空表示"重新组装"模式
 let TEAM_EDIT_ID = null;     // 非空表示"编辑团队"模式
 let AG_SKILLS = [];          // 已选 Skill
 let AG_PLUGINS = {};         // 已选插件 {slot: key}
-const SLOT_OF = {MemoryProvider:'memory', ChunkingStrategy:'chunking',
-                 IntentRecognizer:'intent', ContextCompressor:'compress', WorkflowNode:'workflow'};
+const SLOT_OF = {
+  MemoryProvider:'memory', ChunkingStrategy:'chunking',
+  IntentRecognizer:'intent', ContextCompressor:'compress',
+  WorkflowNode:'workflow', ToolProvider:'tool', HostPlugin:'host', ClientUI:'host',
+};
+const MULTI_SLOTS = new Set(['workflow', 'compress', 'tool', 'host']);
 
 window.loadAgentPickers = async () => {
   const sm = document.querySelector('#ag-skill-menu'), pm = document.querySelector('#ag-plugin-menu');
@@ -3129,10 +3474,13 @@ async function refreshMenuItems() {
   if (pl) pl.innerHTML = plugins.filter(p => p.enabled && (!pq || (p.key+p.name+p.description).toLowerCase().includes(pq)))
     .map(p => {
       const base = SLOT_OF[p.extension_point] || 'workflow';
-      const isMulti = (base === 'workflow' || base === 'compress');
+      const isMulti = MULTI_SLOTS.has(base);
       const slotKey = isMulti ? `${base}:${p.key}` : base;
       const picked = AG_PLUGINS[slotKey] === p.key || AG_PLUGINS[base] === p.key;
-      return `<button class="menu-item" style="${picked?'color:var(--acc);font-weight:600':''}" onclick="agAddPlugin('${esc(p.key)}','${esc(p.extension_point)}')">${picked?'✓ ':''}${esc(p.name)} <span class="tag">${esc(p.key)}</span>${isMulti?'<span class="tag acc" style="margin-left:4px">可叠加</span>':''}</button>`;
+      const tCount = (p.dsh_tools || []).length;
+      const uiHint = p.dsh_kind === 'ui-only' ? '<span class="tag warn" style="margin-left:4px">仅DSH UI</span>' : '';
+      const toolHint = tCount ? `<span class="tag ok" style="margin-left:4px">${tCount}工具</span>` : '';
+      return `<button class="menu-item" style="${picked?'color:var(--acc);font-weight:600':''}" onclick="agAddPlugin('${esc(p.key)}','${esc(p.extension_point)}')">${picked?'✓ ':''}${esc(p.name)} <span class="tag">${esc(p.key)}</span>${toolHint}${uiHint}${isMulti?'<span class="tag acc" style="margin-left:4px">可叠加</span>':''}</button>`;
     }).join('')
     || '<div class="dim" style="padding:8px">无匹配插件</div>';
 }
@@ -3154,7 +3502,7 @@ window.agAddSkill = name => {
 };
 window.agAddPlugin = (key, ep) => {
   const base = SLOT_OF[ep] || 'workflow';
-  const slot = (base === 'workflow' || base === 'compress') ? `${base}:${key}` : base;
+  const slot = MULTI_SLOTS.has(base) ? `${base}:${key}` : base;
   AG_PLUGINS[slot] = key;
   renderPicked();
 };

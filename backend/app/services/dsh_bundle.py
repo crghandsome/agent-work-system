@@ -35,6 +35,9 @@ ROLE_MAP = {
     "IntentRecognizer": "intent-recognizer",
     "ContextCompressor": "context-compressor",
     "WorkflowNode": "workflow-node",
+    "ToolProvider": "tool-provider",
+    "HostPlugin": "host-plugin",
+    "ClientUI": "client-ui",
 }
 
 

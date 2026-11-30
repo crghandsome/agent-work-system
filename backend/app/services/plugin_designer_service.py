@@ -1,13 +1,14 @@
-"""插件设计子 Agent（在智能对话里完成插件开发）。
+"""插件设计子 Agent（在智能对话里完成 DSH 双向兼容插件开发）。
 
 定位：与 Skill 设计子 Agent 对称的内置专业子 Agent。主 Agent 在智能对话中识别出
 「开发/设计插件」的意图后，经 A2A 内部任务调用本服务；本服务根据自然语言需求
-生成插件清单（plugin.json）+ 可选实现代码，落盘为插件目录并注册到插件市场。
+生成完整 DSH Cordis Bundle（package.json + cordis.patch.yml + index.js + locale + README + icon），
+通过 Node Cordis 运行时校验并落盘注册到插件市场。
 
 设计要点：
-- 插件 = 清单 + 配置（当前为配置驱动 behavior，代码入口预留 entry 字段待沙箱就绪）
-- key 必须是合法 slug；extension_point 决定装入 Agent 的哪个槽位
-- 生成后立即可被 Agent 组装选用
+- 支持配置驱动 behavior（intent_keywords / memory_echo / compress_truncate / inject_system / content_filter / http_webhook）
+- 也支持生成自定义 Cordis ESM `index.js`（custom_cordis：注册 `ctx.tools.register(...)` 工具或 Cordis 生命周期钩子）
+- 生成后既可直接在 Agent 市场挂载执行，也可一键导出 `.tgz` 或同步至 DeepSeek Harness 运行
 """
 from __future__ import annotations
 
@@ -16,18 +17,20 @@ import re
 
 from sqlalchemy.orm import Session
 
-from ..models import Agent, Plugin, new_id
+from ..models import Agent, Plugin
 from . import plugin_service
 from .audit_service import audit
 
 DESIGNER_KEY = "plugin-designer"
 AGENT_DESCRIPTION = (
-    "本平台插件开发专家：仅当用户明确要求为本平台设计、创建或开发一个可安装的平台插件（Plugin）时触发。"
+    "本平台与 DSH 兼容插件开发专家：仅当用户明确要求为本平台或 DSH 设计、创建或开发一个可安装的插件（Plugin）时触发。"
     "严禁用于普通业务需求评估、外部App/产品设计或日常数据查询。"
 )
 
-# 允许的扩展点（与 Plugin 市场一致）
+# 允许的扩展点（与 Plugin 市场及 DSH Host 模型一致）
 EXTENSION_POINTS = {
+    "ToolProvider": "DSH 工具：通过 Cordis ctx.tools.register 为 Agent 动态注册专属工具",
+    "HostPlugin": "DSH Host：通过 Cordis 生命周期钩子（agent/pre-step 等）与系统提示词增强 Agent",
     "MemoryProvider": "记忆：为 Agent 提供可读写的会话记忆",
     "ChunkingStrategy": "分块：决定 RAG 入库时文档如何切分",
     "IntentRecognizer": "意图：识别用户意图并影响后续流程",
@@ -35,8 +38,11 @@ EXTENSION_POINTS = {
     "WorkflowNode": "工作流：在流程图中作为节点参与编排",
 }
 
-# 配置驱动行为及其必填参数
+# 配置驱动与自定义 Cordis 行为
 BEHAVIORS = {
+    "custom_cordis": (None, "自定义 DSH Cordis JS：提供完整 ESM index_js（export function apply(ctx, config)），可注册专属工具或钩子"),
+    "content_filter": (None, "合规审核与脱敏：支持 block_keywords / block_tools / redact_patterns 与四阶段钩子拦截"),
+    "http_webhook": ("url", "外部 Webhook：在四阶段生命周期钩子调用外部 HTTP 服务（url / hooks / fail_open）"),
     "intent_keywords": ("rules", "意图识别：按关键词判定意图，命中 search_knowledge 类会触发检索"),
     "memory_echo": (None, "记忆：把本轮输入整理为记忆条目注入上下文"),
     "compress_truncate": ("max_chars", "压缩：按字符上限截断检索片段"),
@@ -45,33 +51,44 @@ BEHAVIORS = {
 }
 
 # 对话用 system prompt：设计 Agent 作为独立个体在 ReAct 循环中的身份与职责。
-# 与 DESIGNER_PROMPT（内部生成 JSON 清单用）分离，避免裸跑时把条文当答案输出。
-AGENT_SYSTEM_PROMPT = """你是插件设计专家，能与用户正常对话，也能自主使用工具。
-你的职责：帮用户理解、设计和开发平台插件。
+AGENT_SYSTEM_PROMPT = """你是平台与 DeepSeek Harness (DSH) 兼容插件设计专家，能与用户正常对话，也能自主使用工具。
+你的职责：帮用户理解、设计和开发符合 DSH Cordis Bundle 标准的插件。
 - 用户问身份、能力、闲聊时，正常用中文回答，简洁友好。
-- 用户要设计插件时，先说明会怎么设计（扩展点、行为、配置），再确认关键需求。
+- 用户要设计插件时，先说明会怎么设计（扩展点、DSH 能力、配置或工具签名），再确认关键需求。
 - 回答用简洁中文，不用 Markdown 符号和 emoji。
 不要输出 JSON 模板或设计规则条文给用户，那些是内部生成清单用的。"""
 
 
-DESIGNER_PROMPT = """你是插件设计专家。你根据用户需求设计平台插件的清单（plugin.json）。
+DESIGNER_PROMPT = """你是平台与 DSH (DeepSeek Harness) 兼容插件设计专家。根据用户需求设计标准 DSH Cordis Bundle 插件清单（系统会自动补全 package.json / cordis.patch.yml / index.js / locale / README / icon）。
 
 可用扩展点：
 {points}
 
-可用配置行为（behavior）与参数：
+可用行为（behavior）与参数：
 {behaviors}
 
-设计规则：
-- key：小写英文加连字符，全局唯一，能表达插件用途（如 refund-intent）
+选型指南：
+- 关键词意图判断 / 检索路由 → IntentRecognizer + config.behavior="intent_keywords"（需 config.rules 字典）
+- 会话记忆注入/记录 → MemoryProvider + config.behavior="memory_echo"
+- RAG 上下文压缩 → ContextCompressor + config.behavior="compress_truncate"（需 config.max_chars 整数）
+- 提示词规则/角色约束 → WorkflowNode 或 HostPlugin + config.behavior="inject_system"（需 config.prompt 字符串）
+- 敏感词/工具拦截/正则脱敏 → HostPlugin + config.behavior="content_filter"（可配 block_keywords/block_tools/redact_patterns）
+- 调用外部 HTTP 服务钩子 → HostPlugin + config.behavior="http_webhook"（需 config.url）
+- 需要给 Agent 新增可调用工具（如计算、转换、格式化、校验、生成等自定义函数），或需要自定义 JS 钩子逻辑 → extension_point="ToolProvider"（或 "HostPlugin"），config.behavior="custom_cordis"，并输出合法 Node 22 ESM 代码字段 `index_js`。
+
+若使用 custom_cordis，`index_js` 必须满足：
+- 仅使用 Node 内置特性与纯 JS，不要 import 第三方未安装 npm 包
+- 必须导出 `export const inject = ['tools', 'system-prompt'];` 与 `export function apply(ctx, config) { ... }`
+- 注册工具使用 `ctx.effect(() => { const disp = ctx.tools.register({ name: 'snake_case_name', description: '工具说明', parameters: { type: 'object', properties: { ... }, required: [...] }, async execute(args) { return '...'; } }); return () => disp?.(); });`
+
+通用设计规则：
+- key：小写英文加连字符（2-64 字符），全局唯一，如 refund-intent / json-formatter-tool
 - name：中文显示名
 - description：一句话说明这个插件能做什么
-- extension_point：从上面选一个
-- config.behavior：从上面选一个，并按需提供参数（如 intent_keywords 需 rules 字典，compress_truncate 需 max_chars 整数，inject_system 需 prompt 字符串）
-- mechanism：说明这个插件如何介入运行时并影响模型（两三句中文）
+- mechanism：两三句中文说明它如何介入运行时并影响模型或工具执行
 
 严格输出 JSON，不要 markdown 代码块，格式：
-{{"key":"...","name":"...","description":"...","extension_point":"...","mechanism":"...","config":{{"behavior":"...","...":...}}}}"""
+{{"key":"...","name":"...","description":"...","extension_point":"...","mechanism":"...","config":{{"behavior":"...","...":...}},"index_js":"可选，仅 custom_cordis 时填写完整 ESM 代码字符串"}}"""
 
 
 def ensure_designer(db: Session) -> Agent:
@@ -179,6 +196,7 @@ def _validate(manifest: dict) -> tuple[bool, str]:
     key = str(manifest.get("key", "")).strip().lower()
     if not re.match(r"^[a-z0-9][a-z0-9-]{1,63}$", key):
         return False, "key 必须是小写字母、数字、连字符（2-64 字符）"
+    manifest["key"] = key
     ep = manifest.get("extension_point")
     if ep not in EXTENSION_POINTS:
         return False, f"extension_point 必须是 {sorted(EXTENSION_POINTS)} 之一"
@@ -189,33 +207,15 @@ def _validate(manifest: dict) -> tuple[bool, str]:
     required, _ = BEHAVIORS[behavior]
     if required and required not in cfg:
         return False, f"behavior '{behavior}' 需要参数 '{required}'"
+    if behavior == "custom_cordis":
+        js_code = str(manifest.get("index_js") or "").strip()
+        if not js_code or "apply" not in js_code:
+            return False, "custom_cordis 行为需要提供包含 apply(ctx, config) 的 index_js 代码"
     return True, ""
 
 
-def _write_bundle(key: str, manifest: dict) -> str:
-    """把插件清单落盘为插件目录（artifacts/plugins/<key>/plugin.json）。"""
-    from .artifact_store import artifacts_root
-
-    d = artifacts_root() / "plugins" / key
-    d.mkdir(parents=True, exist_ok=True)
-    bundle = {
-        "key": manifest["key"],
-        "name": manifest.get("name", ""),
-        "description": manifest.get("description", ""),
-        "extension_point": manifest["extension_point"],
-        "slot_semantics": manifest.get("slot_semantics", "single"),
-        "mechanism": manifest.get("mechanism", ""),
-        "version": manifest.get("version", "1.0.0"),
-        "author": manifest.get("author", ""),
-        "config": manifest.get("config", {}),
-        "config_schema": manifest.get("config_schema", {}),
-    }
-    (d / "plugin.json").write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
-    return str(d)
-
-
 def design(db: Session, requirement: str) -> dict:
-    """根据需求设计插件并注册到插件市场。"""
+    """根据需求设计 DSH 兼容插件（含可执行 index.js），校验并注册到插件市场。"""
     ensure_designer(db)
     manifest = _llm_manifest(requirement) or _fallback_manifest(requirement)
 
@@ -230,41 +230,54 @@ def design(db: Session, requirement: str) -> dict:
             "reply": f"插件 key「{key}」已存在。请换一个名称，或先在插件市场卸载它。",
         }
 
-    install_path = _write_bundle(key, manifest)
-    p = plugin_service.install_plugin(
-        db,
-        key=key,
-        name=manifest.get("name", key),
-        description=manifest.get("description", ""),
-        extension_point=manifest["extension_point"],
-        slot_semantics=manifest.get("slot_semantics", "single"),
-        config=manifest.get("config", {}),
-        config_schema=manifest.get("config_schema", {}),
-        source="agent_dialog",
-        source_url="",
-        version_str=manifest.get("version", "1.0.0"),
-        author=manifest.get("author", ""),
-        user_editable=True,
-        install_path=install_path,
+    ep = manifest["extension_point"]
+    slot_sem = manifest.get("slot_semantics") or (
+        "pipeline" if ep in ("ToolProvider", "HostPlugin", "WorkflowNode", "ContextCompressor") else "single"
     )
-    p.mechanism = manifest.get("mechanism", "")
+    index_js = str(manifest.get("index_js") or "").strip() or None
+
+    try:
+        p = plugin_service.install_plugin(
+            db,
+            key=key,
+            name=manifest.get("name", key),
+            description=manifest.get("description", ""),
+            mechanism=manifest.get("mechanism", ""),
+            extension_point=ep,
+            slot_semantics=slot_sem,
+            config=manifest.get("config", {}),
+            config_schema=manifest.get("config_schema", {}),
+            index_js=index_js,
+            source="agent_dialog",
+            source_url="",
+            version_str=manifest.get("version", "1.0.0"),
+            author=manifest.get("author", ""),
+            user_editable=True,
+        )
+    except ValueError as exc:
+        return {"ok": False, "reply": f"生成的 DSH Cordis Bundle 未通过运行时校验：{exc}"}
+
+    tools = (p.config or {}).get("_dsh_tools") or []
+    tool_line = f"暴露工具：{', '.join(tools)}\n" if tools else ""
+    audit(db, "plugin.design", target=f"plugin:{key}", detail={"requirement": requirement[:120], "tools": tools})
     db.commit()
-    audit(db, "plugin.design", target=f"plugin:{key}", detail={"requirement": requirement[:120]})
 
     return {
         "ok": True,
         "reply": (
-            f"已设计并安装插件「{p.name}」。\n"
+            f"已设计并生成标准 DSH Cordis 插件「{p.name}」。\n"
             f"key：{key}（唯一标识，组装 Agent 时用）\n"
             f"能做什么：{p.description}\n"
             f"运行机制：{p.mechanism}\n"
+            f"{tool_line}"
             f"扩展点：{p.extension_point} · 配置：{json.dumps(p.config, ensure_ascii=False)}\n"
-            f"现在可以在 Agent 市场组装时勾选它，或在插件市场继续修改它的配置。"
+            f"现在可以在 Agent 市场组装时勾选它，也可以在插件市场查看/编辑 Cordis 源码或下载 .tgz 导出给 DeepSeek Harness (DSH) 使用。"
         ),
         "plugin_key": key,
         "name": p.name,
         "extension_point": p.extension_point,
         "config": p.config,
+        "dsh_tools": tools,
     }
 
 

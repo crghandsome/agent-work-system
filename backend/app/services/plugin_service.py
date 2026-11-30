@@ -161,28 +161,126 @@ def _safe_key(key: str) -> str:
     return key
 
 
+def _sync_custom_aws_bundle_meta(p: Plugin) -> None:
+    """当自定义 index.js 保留不重生成时，若仍为本平台 @local/aws-* Bundle，同步更新其元文件供 DSH 导出。"""
+    from .artifact_store import plugin_dir
+    from . import dsh_bundle
+
+    d = plugin_dir(p.key)
+    pkg_file = d / "package.json"
+    if not pkg_file.exists():
+        return
+    try:
+        pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not str(pkg.get("name") or "").startswith("@local/aws-"):
+        return
+    files = dsh_bundle.render_bundle_files(p)
+    for rel in ("package.json", "cordis.patch.yml", "locale/en.json", "locale/zh.json", "README.md"):
+        content = files.get(rel)
+        if content is None:
+            continue
+        target = d / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+def _probe_and_apply_runtime_caps(key: str, cfg: dict, current_ep: str) -> tuple[list[str], str, dict]:
+    """在 plugin-runtime 中校验并探测自定义 Cordis 插件暴露的工具与合法性。"""
+    from . import plugin_runtime_client
+
+    next_cfg = dict(cfg or {})
+    probe_scope = f"_probe_{key}"
+    plugin_runtime_client.reload()
+    try:
+        caps = plugin_runtime_client.resolve_agent(
+            probe_scope, [{"key": key, "slot": f"host:{key}", "config": next_cfg}]
+        )
+    except Exception as exc:
+        raise ValueError(f"插件代码运行时校验失败: {exc}") from exc
+    finally:
+        try:
+            plugin_runtime_client.reload(probe_scope)
+        except Exception:
+            pass
+
+    errors = caps.get("errors") or []
+    if errors:
+        err_msg = errors[0].get("error") or str(errors[0])
+        raise ValueError(f"插件 JS 代码加载失败: {err_msg}")
+
+    tool_names = [t["name"] for t in (caps.get("tools") or []) if t.get("name")]
+    next_cfg["_dsh_kind"] = next_cfg.get("_dsh_kind") or "host"
+    next_cfg["_dsh_tools"] = tool_names
+
+    ep = current_ep or "HostPlugin"
+    if tool_names and ep in ("WorkflowNode", "HostPlugin", ""):
+        ep = "ToolProvider"
+    return tool_names, ep, next_cfg
+
+
 def install_plugin(db: Session, *, key: str, name: str, description: str,
                    extension_point: str, slot_semantics: str = "single",
                    source: str = "market", source_url: str = "",
+                   mechanism: str = "",
                    config: dict | None = None, config_schema: dict | None = None,
+                   index_js: str | None = None,
                    version_str: str = "1.0.0", author: str = "",
                    user_editable: bool = True, install_path: str = "") -> Plugin:
-    """安装插件（市场/GitHub/本地）：已存在则拒绝，提示先卸载。"""
+    """安装插件（市场/GitHub/本地/自定义 Cordis 代码）：已存在则拒绝，提示先卸载。"""
+    from .artifact_store import delete_plugin_dir, plugin_dir
+    from . import dsh_bundle
+
     key = _safe_key(key)
     if db.query(Plugin).filter(Plugin.key == key).first():
         raise ValueError(f"插件 '{key}' 已安装，请先卸载")
+
+    ep = extension_point or "WorkflowNode"
+    if ep in ("ToolProvider", "HostPlugin", "ClientUI"):
+        slot_sem = "pipeline"
+    else:
+        slot_sem = slot_semantics or "single"
+
     p = Plugin(
         id=new_id("plugin"), key=key, name=name or key, description=description or "",
-        extension_point=extension_point, slot_semantics=slot_semantics or "single",
-        config_schema=config_schema or {}, config=config or {}, builtin=False, enabled=True,
+        mechanism=mechanism or "",
+        extension_point=ep, slot_semantics=slot_sem,
+        config_schema=config_schema or {}, config=dict(config or {}), builtin=False, enabled=True,
         source=source, source_url=source_url, version_str=version_str, author=author,
         user_editable=user_editable, install_path=install_path,
     )
     db.add(p)
     db.flush()
-    audit(db, "plugin.install", target=f"plugin:{key}",
-          detail={"source": source, "source_url": source_url, "extension_point": extension_point})
     sync_plugin_to_disk(db, p)  # 目录是真相源
+
+    custom_js = (index_js or "").strip()
+    if custom_js:
+        clean_js = index_js.replace(dsh_bundle.AUTO_GEN_MARKER, "// @aws-custom-dsh-bundle")
+        idx_file = plugin_dir(key) / "index.js"
+        idx_file.write_text(clean_js, encoding="utf-8")
+        try:
+            tool_names, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
+        except Exception:
+            delete_plugin_dir(key)
+            db.rollback()
+            raise
+        p.extension_point = resolved_ep
+        if resolved_ep in ("ToolProvider", "HostPlugin", "ClientUI"):
+            p.slot_semantics = "pipeline"
+        p.config = next_cfg
+        if not p.mechanism:
+            p.mechanism = (
+                f"自定义 DSH Cordis Host 插件：暴露工具 {', '.join(tool_names)}。"
+                if tool_names
+                else "自定义 DSH Cordis Host 插件（通过 Node Cordis 运行时执行 apply(ctx, config)）。"
+            )
+        sync_plugin_to_disk(db, p)
+        _sync_custom_aws_bundle_meta(p)
+
+    audit(db, "plugin.install", target=f"plugin:{key}",
+          detail={"source": source, "source_url": source_url, "extension_point": p.extension_point,
+                  "custom_js": bool(custom_js)})
     db.commit()
     return p
 
@@ -384,11 +482,19 @@ def set_enabled(db: Session, key: str, enabled: bool) -> dict:
 
 def update_plugin(db: Session, key: str, *, name: str = "", description: str = "",
                   mechanism: str = "", config: dict | None = None,
-                  config_schema: dict | None = None) -> dict:
-    """修改插件的显示名/简介/运行机制/配置。所有插件（含内置）均可修改。"""
+                  config_schema: dict | None = None, index_js: str | None = None) -> dict:
+    """修改插件的显示名/简介/运行机制/配置/Cordis 源码。所有插件（含内置）均可修改。"""
+    from .artifact_store import plugin_dir
+    from . import dsh_bundle, plugin_runtime_client
+
     p = db.query(Plugin).filter(Plugin.key == key).first()
     if not p:
         raise ValueError(f"插件 '{key}' 不存在")
+
+    d = plugin_dir(key)
+    idx_file = d / "index.js"
+    old_idx = idx_file.read_text(encoding="utf-8", errors="replace") if idx_file.exists() else None
+
     if name:
         p.name = name
     if description:
@@ -396,14 +502,58 @@ def update_plugin(db: Session, key: str, *, name: str = "", description: str = "
     if mechanism:
         p.mechanism = mechanism
     if config is not None:
-        p.config = config
+        merged_cfg = dict(config)
+        for internal_k in ("_dsh_kind", "_dsh_tools", "_mcp_servers"):
+            if internal_k not in merged_cfg and isinstance(p.config, dict) and internal_k in p.config:
+                merged_cfg[internal_k] = p.config[internal_k]
+        p.config = merged_cfg
     if config_schema is not None:
         p.config_schema = config_schema
-    audit(db, "plugin.update", target=f"plugin:{key}")
+
     sync_plugin_to_disk(db, p)
+
+    custom_js_edited = index_js is not None and bool(index_js.strip())
+    if custom_js_edited:
+        clean_js = index_js.replace(dsh_bundle.AUTO_GEN_MARKER, "// @aws-custom-dsh-bundle")
+        d.mkdir(parents=True, exist_ok=True)
+        idx_file.write_text(clean_js, encoding="utf-8")
+        try:
+            tool_names, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
+        except Exception:
+            if old_idx is not None:
+                idx_file.write_text(old_idx, encoding="utf-8")
+            elif idx_file.exists():
+                idx_file.unlink()
+            try:
+                plugin_runtime_client.reload()
+            except Exception:
+                pass
+            db.rollback()
+            raise
+        p.config = next_cfg
+        p.extension_point = resolved_ep
+        if resolved_ep in ("ToolProvider", "HostPlugin", "ClientUI"):
+            p.slot_semantics = "pipeline"
+        sync_plugin_to_disk(db, p)
+        _sync_custom_aws_bundle_meta(p)
+    else:
+        _sync_custom_aws_bundle_meta(p)
+        try:
+            plugin_runtime_client.reload()
+        except Exception:
+            pass
+
+    audit(db, "plugin.update", target=f"plugin:{key}", detail={"custom_js_edited": custom_js_edited})
     db.commit()
-    return {"key": key, "name": p.name, "description": p.description,
-            "mechanism": p.mechanism, "config": p.config}
+    return {
+        "key": key,
+        "name": p.name,
+        "description": p.description,
+        "mechanism": p.mechanism,
+        "extension_point": p.extension_point,
+        "config": p.config,
+        "dsh_tools": (p.config or {}).get("_dsh_tools", []),
+    }
 
 
 def uninstall_plugin(db: Session, key: str) -> bool:
@@ -425,8 +575,12 @@ def to_dict(p: Plugin) -> dict:
 
     cfg = p.config or {}
     d = plugin_dir(p.key)
-    has_icon = (d / "icon.svg").is_file() or (d / "icon.png").is_file()
-    has_detail = (d / "README.md").is_file() or (d / "detail.zh.md").is_file()
+    has_icon = (
+        (d / "icon.svg").is_file()
+        or (d / "icon.png").is_file()
+        or (d / "icons" / "icon.png").is_file()
+    )
+    has_detail = (d / "README.md").is_file() or (d / "detail.zh.md").is_file() or (d / "detail.en.md").is_file()
     return {
         "id": p.id, "key": p.key, "name": p.name, "description": p.description,
         "mechanism": p.mechanism,

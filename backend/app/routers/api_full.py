@@ -390,9 +390,12 @@ class PluginInstallIn(BaseModel):
     key: str
     name: str = ""
     description: str = ""
+    mechanism: str = ""
     extension_point: str = "WorkflowNode"
     slot_semantics: str = "single"
+    config: dict = Field(default_factory=dict)
     config_schema: dict = Field(default_factory=dict)
+    index_js: str | None = None
     source: str = "market"           # market|github|local
     source_url: str = ""
     author: str = ""
@@ -400,15 +403,17 @@ class PluginInstallIn(BaseModel):
 
 @router.post("/plugins/install")
 def plugin_install(body: PluginInstallIn, db: Session = Depends(get_db)):
-    """从市场/GitHub 安装插件（按清单字段）。"""
+    """从市场/GitHub 或自定义 Cordis 代码安装插件。"""
     from ..services.plugin_service import install_plugin, to_dict
 
     try:
         p = install_plugin(
             db, key=body.key, name=body.name, description=body.description,
+            mechanism=body.mechanism,
             extension_point=body.extension_point, slot_semantics=body.slot_semantics,
-            config_schema=body.config_schema, source=body.source, source_url=body.source_url,
-            author=body.author,
+            config=body.config, config_schema=body.config_schema,
+            index_js=body.index_js,
+            source=body.source, source_url=body.source_url, author=body.author,
         )
     except ValueError as exc:
         raise HTTPException(409 if "已安装" in str(exc) else 422, str(exc))
@@ -600,19 +605,24 @@ class PluginUpdateIn(BaseModel):
     mechanism: str = ""
     config: dict | None = None
     config_schema: dict | None = None
+    index_js: str | None = None
 
 
 @router.put("/plugins/{key}")
 def plugin_update(key: str, body: PluginUpdateIn, db: Session = Depends(get_db)):
-    """修改插件（所有插件均可修改）。"""
+    """修改插件（所有插件均可修改；支持更新 config 与 Cordis index.js 代码并热重载校验）。"""
     from ..services import asset_sync
     from ..services.plugin_service import update_plugin
 
     try:
-        res = update_plugin(db, key, name=body.name, description=body.description,
-                            mechanism=body.mechanism, config=body.config, config_schema=body.config_schema)
+        res = update_plugin(
+            db, key, name=body.name, description=body.description,
+            mechanism=body.mechanism, config=body.config,
+            config_schema=body.config_schema, index_js=body.index_js,
+        )
     except ValueError as exc:
-        raise HTTPException(404, str(exc))
+        msg_str = str(exc)
+        raise HTTPException(404 if "不存在" in msg_str else 422, msg_str)
     asset_sync.mark_synced("plugins", db)
     return res
 

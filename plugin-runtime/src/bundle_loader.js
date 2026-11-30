@@ -183,19 +183,21 @@ function normalizeInjectDeps(rawInject) {
   return [];
 }
 
+// agentScope -> { fingerprint, mounts: [...] }
+const MOUNT_CACHE = new Map();
+let RELOAD_EPOCH = 0;
+
 export async function loadPluginModule(entryPath) {
   const st = fs.statSync(entryPath);
-  const url = `${pathToFileURL(entryPath).href}?v=${Math.trunc(st.mtimeMs)}`;
+  const url = `${pathToFileURL(entryPath).href}?v=${Math.trunc(st.mtimeMs)}-${st.size}-${RELOAD_EPOCH}`;
   const mod = await import(url);
   const inject = normalizeInjectDeps(mod.inject ?? mod.default?.inject);
   const Config = mod.Config || mod.default?.Config || null;
   return { mod, inject, Config, mtimeMs: st.mtimeMs };
 }
 
-// agentScope -> { fingerprint, mounts: [...] }
-const MOUNT_CACHE = new Map();
-
 export function clearMountCache(agentScope = '') {
+  RELOAD_EPOCH += 1;
   if (agentScope) {
     const cached = MOUNT_CACHE.get(agentScope);
     if (cached) {
@@ -222,16 +224,19 @@ export async function mountAgentPlugins({ pluginsDir, storageDir, agentScope = '
     const bundleDir = path.join(pluginsDir, key);
     let desc = null;
     let entryMtime = 0;
+    let entrySize = 0;
     let err = '';
     try {
       desc = inspectBundleDir(bundleDir);
       if (desc.entry && fs.existsSync(desc.entry)) {
-        entryMtime = Math.trunc(fs.statSync(desc.entry).mtimeMs);
+        const st = fs.statSync(desc.entry);
+        entryMtime = Math.trunc(st.mtimeMs);
+        entrySize = st.size;
       }
     } catch (e) {
       err = e?.message || String(e);
     }
-    fpParts.push(`${slot}:${key}:${entryMtime}:${JSON.stringify(cfg)}:${err}`);
+    fpParts.push(`${slot}:${key}:${entryMtime}:${entrySize}:${JSON.stringify(cfg)}:${err}`);
     inspected.push({ key, slot, cfg, desc, err });
   }
 
