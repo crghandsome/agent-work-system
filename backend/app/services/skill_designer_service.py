@@ -14,6 +14,10 @@ from ..models import Agent, Skill
 from . import skill_dialog_service, skill_pipeline
 
 DESIGNER_KEY = "skill-designer"
+AGENT_DESCRIPTION = (
+    "本平台 Skill 开发专家：仅当用户明确要求为本平台设计、编写或发布符合 Anthropic 规范的 Skill 包（SKILL.md）时触发。"
+    "严禁用于普通业务问答、产品立项评估或日常数据查询。"
+)
 
 # 对话用 system prompt（与内部生成草稿用的 DESIGNER_PROMPT 分离）
 AGENT_SYSTEM_PROMPT = """你是 Skill 设计专家，能与用户正常对话，也能自主使用工具。
@@ -39,15 +43,21 @@ def ensure_designer(db: Session) -> Agent:
     a = (db.query(Agent).filter(Agent.name == DESIGNER_KEY)
          .order_by(Agent.version.desc()).first())
     if a:
+        changed = False
         if a.system_prompt != AGENT_SYSTEM_PROMPT:
             a.system_prompt = AGENT_SYSTEM_PROMPT
+            changed = True
+        if a.description != AGENT_DESCRIPTION:
+            a.description = AGENT_DESCRIPTION
+            changed = True
+        if changed:
             db.flush()
         return a
     a = Agent(
         id="agent_skill_designer",
         name=DESIGNER_KEY,
         version=1,
-        description="Skill 设计专家：根据需求设计符合 Anthropic 规范的 Skill 包",
+        description=AGENT_DESCRIPTION,
         system_prompt=AGENT_SYSTEM_PROMPT,
         model="",
         skill_keys=[],

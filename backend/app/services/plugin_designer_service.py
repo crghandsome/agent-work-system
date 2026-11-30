@@ -21,6 +21,10 @@ from . import plugin_service
 from .audit_service import audit
 
 DESIGNER_KEY = "plugin-designer"
+AGENT_DESCRIPTION = (
+    "本平台插件开发专家：仅当用户明确要求为本平台设计、创建或开发一个可安装的平台插件（Plugin）时触发。"
+    "严禁用于普通业务需求评估、外部App/产品设计或日常数据查询。"
+)
 
 # 允许的扩展点（与 Plugin 市场一致）
 EXTENSION_POINTS = {
@@ -75,16 +79,22 @@ def ensure_designer(db: Session) -> Agent:
     a = (db.query(Agent).filter(Agent.name == DESIGNER_KEY)
          .order_by(Agent.version.desc()).first())
     if a:
-        # 迁移：旧版本把内部 DESIGNER_PROMPT 当对话 prompt，换成对话专用 prompt
+        # 迁移：旧版本把内部 DESIGNER_PROMPT 当对话 prompt，并同步最新收口描述
+        changed = False
         if a.system_prompt != AGENT_SYSTEM_PROMPT:
             a.system_prompt = AGENT_SYSTEM_PROMPT
+            changed = True
+        if a.description != AGENT_DESCRIPTION:
+            a.description = AGENT_DESCRIPTION
+            changed = True
+        if changed:
             db.flush()
         return a
     a = Agent(
         id="agent_plugin_designer",
         name=DESIGNER_KEY,
         version=1,
-        description="插件设计专家：根据需求生成可安装的插件清单与配置",
+        description=AGENT_DESCRIPTION,
         system_prompt=AGENT_SYSTEM_PROMPT,
         model="",
         skill_keys=[],

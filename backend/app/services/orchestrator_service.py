@@ -194,23 +194,34 @@ def _capability_block(
     return "\n".join(parts)
 
 
-DELEGATE_PLAN_SYSTEM = """你是主 Agent 的任务分派决策器。
+DELEGATE_PLAN_SYSTEM = """你是主 Agent 的总控路由器。你需要通盘对比「主 Agent 自带工具（MCP / 知识库）」与「外部专业 Agent / 团队」，决定交由谁处理最高效准确。
 
-你可协作的专业 Agent（名称：职责）：
+一、主 Agent 自身已接入的 MCP 外部工具（可直接调用，无需委托）：
+{mcp_tools}
+此外主 Agent 自带内部知识库检索（knowledge_search）。
+
+二、可委托的专业子 Agent（名称：职责）：
 {candidates}
 
-可协作的 Agent 团队（名称：职责）：
+三、可委托的专业 Agent 团队（名称：职责）：
 {teams}
 
-判断用户当前消息是否应该委托给某个专业 Agent 或团队处理，还是由你自己直接回答。
+【路由优先级与边界规则（必须严格遵守）】
+1. **外部系统实时数据 / 工具直调优先自己做（返回 delegate=false）**：
+   - 凡是查询外部业务平台的实时指标/状态/列表/详情（例如用 `qxb` MCP 查黔薪保实时项目、6个百分百合规指标、考勤/工资/看板明细），或查询高德地图路线/POI/天气（`amap` MCP），或检索内部知识库，主 Agent 完全有能力自己调用 MCP 工具完成，**必须返回 {{"delegate": false}}**！
+2. **仅在明显匹配专项 SOP 或复杂多步生成任务时才委托（delegate=true）**：
+   - 仅当用户明确需要某个子 Agent 的专项 Skill 流程（例如生成建筑劳资 Word 报告、创建本平台插件/Skill）或团队的专职多阶段闭环流程（例如内部产品/项目立项评估、WBS 拆解排期、PMO 任务单巡检或交付物 DoD 验收）时，才委托。
+3. **严禁表面关键词误匹配**：
+   - 查外部平台指标/合规情况 ≠ 内部研发 PMO 进度巡检（不要委托 `ai-pmo-team`）。
+   - 只是查询某项数据/指标 ≠ 生成正式 Word 报告（不要委托 `建筑报告生成机器人`）。
+   - 提出一个外部业务 App/产品需求 ≠ 为本平台开发插件或 Skill（不要委托 `plugin-designer` / `skill-designer`）。
+   - 拿不准、或主 Agent 自己调 MCP 就能解决时，一律返回 {{"delegate": false}}。
 
 严格输出一个 JSON 对象（不要 markdown 代码块，不要其他文字）：
-1) 不需要委托（普通闲聊、通用知识、能力询问、或你的知识足以回答）：
+1) 由主 Agent 自己处理（直接回答、知识库检索或调用 MCP 工具）：
 {{"delegate": false}}
-2) 需要委托（用户问题明显匹配某个子 Agent/团队的职责）：
-{{"delegate": true, "thought": "简短说明为什么委托", "target": "Agent或团队名称", "message": "转交给目标的任务描述（可包含用户原始需求）"}}
-
-注意：只有当用户问题确实落在某个候选的职责范围内才委托；否则自己回答。
+2) 委托给专业 Agent 或团队：
+{{"delegate": true, "thought": "简短说明为什么必须委托以及为何主 Agent 自身工具不足以替代", "target": "Agent或团队名称", "message": "转交给目标的任务描述（可包含用户原始需求）"}}
 """
 
 
@@ -242,8 +253,15 @@ def _execute_delegation(db, target: str, message: str, trace_id: str, on_event=N
             "files": task.files or []}
 
 
-def _plan_delegation(db, user_text: str, history: list[dict], db_agents: list[Agent], model: str = "") -> dict | None:
-    """让主 Agent 的 LLM 自主决策是否委托子 Agent/团队，以及委托给谁。
+def _plan_delegation(
+    db,
+    user_text: str,
+    history: list[dict],
+    db_agents: list[Agent],
+    mcp_servers: list | None = None,
+    model: str = "",
+) -> dict | None:
+    """让主 Agent 的 LLM 在完整视野（自身 MCP 工具 + 子 Agent + 团队）下自主路由。
 
     这是决策层（替代写死的意图判断）；执行层仍统一走 A2A task。
     """
@@ -261,24 +279,41 @@ def _plan_delegation(db, user_text: str, history: list[dict], db_agents: list[Ag
     if not agents and not teams:
         return None
 
-    cand_lines = "\n".join(
-        f"- {a.name}：{(a.description or a.system_prompt or '')[:120]}" for a in agents
-    ) or "（无）"
+    if mcp_servers is None:
+        mcp_servers = _enabled_mcp_servers(db)
+    mcp_line_list = []
+    for s in mcp_servers:
+        tools = s.tools or []
+        sample_names = ", ".join(str(t.get("name", "")) for t in tools[:10] if t.get("name"))
+        sdesc = (s.description or s.server_name or "外部工具服务")[:200]
+        mcp_line_list.append(f"- MCP「{s.name}」：{sdesc}（共 {len(tools)} 个工具，示例：{sample_names}）")
+    mcp_lines = "\n".join(mcp_line_list) or "（无已启用 MCP 服务）"
+
+    cand_line_list = []
+    for a in agents:
+        ad = (a.description or a.system_prompt or "")[:200]
+        sk = f" [Skills: {', '.join(a.skill_keys)}]" if getattr(a, "skill_keys", None) else ""
+        cand_line_list.append(f"- {a.name}：{ad}{sk}")
+    cand_lines = "\n".join(cand_line_list) or "（无）"
 
     team_line_list = []
     for t in teams:
-        tdesc = (t.get("description") or "")[:240]
+        tdesc = (t.get("description") or "")[:260]
         member_caps = []
         for mname in (t.get("members") or []):
             ma = agent_by_name.get(mname)
             if ma and ma.description:
-                member_caps.append(ma.description[:90])
+                member_caps.append(ma.description[:140])
         cap_suffix = f"｜涵盖能力：{'；'.join(member_caps)}" if member_caps else ""
         team_line_list.append(f"- {t['name']}（主理 {t.get('leader','')}）：{tdesc}{cap_suffix}")
     team_lines = "\n".join(team_line_list) or "（无）"
 
-    system = (DELEGATE_PLAN_SYSTEM.replace("{candidates}", cand_lines)
-              .replace("{teams}", team_lines))
+    system = (
+        DELEGATE_PLAN_SYSTEM
+        .replace("{mcp_tools}", mcp_lines)
+        .replace("{candidates}", cand_lines)
+        .replace("{teams}", team_lines)
+    )
     msgs = [*(m for m in _hist(history) if m.get("role") in ("user", "assistant")),
             {"role": "user", "content": user_text}]
     try:
@@ -458,10 +493,14 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
 
     yield sse({"type": "status", "stage": "thinking", "trace_id": trace_id, "message_id": message_id})
 
-    # ── 通用委托决策：主 Agent 的 LLM 自行判断是否需要委托子 Agent/团队
+    # ── 通用委托决策：主 Agent 的 LLM 结合自身 MCP 工具与候选 Agent/团队统筹路由
     #    替代写死的意图判断；执行层统一走 A2A（_execute_delegation）──
+    mcp_servers = _enabled_mcp_servers(db)
     db_agents = _published_agents(db)
-    plan = _plan_delegation(db, user_text, session.history, db_agents, model=model)
+    plan = _plan_delegation(db, user_text, session.history, db_agents, mcp_servers=mcp_servers, model=model)
+    fallback_delegations: list[dict] = []
+    fallback_sub_events: list[dict] = []
+    fallback_reasoning: list[str] = []
     if plan:
         target = plan["target"]
         yield sse({"type": "status", "stage": "delegating", "agent": target})
@@ -483,66 +522,86 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
                 event_sink(payload)
         try:
             out = _execute_delegation(db, target, plan["message"], trace_id, on_event=sub_sink, model=model)
-            yield sse({"type": "delegation", "agent": target,
-                       "state": out["state"], "reason": plan["thought"] or "主 Agent 判断需要专业协作",
-                       "task_id": out["task_id"]})
-            reply = out["reply"]
-            delegations.append({"agent": target, "task_id": out["task_id"],
-                                "state": out["state"], "reason": plan["thought"] or "主 Agent 判断需要专业协作",
-                                "result_preview": reply[:160]})
-            # 子 Agent 生成的交付文件：A2A 任务已透传，前端发事件并持久化
-            delegation_files = list(out.get("files") or [])
-            for f in delegation_files:
-                yield sse({"type": "file", **f})
-            # 主 Agent 综合子 Agent 结果后回复（流式输出思考+正文）
-            _sum_reason: list[str] = []
-            if out["state"] == "completed":
-                summary_system = GENERAL_SYSTEM + "\n\n你已获得专业 Agent 的处理结果，请据此给用户一个清晰、简洁的最终回答，并说明结论来自哪个 Agent。"
-                _sum_base, _sum_key, _sum_mid, _sum_extra, _sum_max = resolve_model_endpoint(model)
-                _sum_reply = []
-                ok_stream = False
-                for _kind, _text in stream_llm(
-                    _sum_base, _sum_key, _sum_mid,
-                    summary_system,
-                    [{"role": "user", "content":
-                      f"用户问题：{user_text}\n\n专业 Agent「{target}」的处理结果：\n{reply}\n\n请综合回复用户。"}],
-                    extra_body=_sum_extra,
-                    max_tokens=_sum_max,
-                ):
-                    if canceled():
-                        break
-                    if _kind == "reasoning":
-                        _sum_reason.append(_text)
-                        yield sse({"type": "reasoning", "delta": _text})
-                    elif _kind == "content":
-                        _sum_reply.append(_text)
-                        yield sse({"type": "content", "delta": _text})
-                    elif _kind in ("usage", "done"):
-                        ok_stream = True
-                if ok_stream and "".join(_sum_reply).strip():
-                    reply = "".join(_sum_reply)
-                else:
-                    raw, _u, _m = ModelGateway(db).complete(
+            reply = out["reply"] or ""
+            is_out_of_scope = "[OUT_OF_SCOPE]" in reply
+            if is_out_of_scope or out["state"] == "failed":
+                rej_state = "rejected" if is_out_of_scope else "failed"
+                clean_reason = reply.replace("[OUT_OF_SCOPE]", "").strip() or (plan["thought"] or "超出子 Agent 职责范围")
+                rej_note = f"[委托退回] {target}（{rej_state}）：{clean_reason}\n改为由主 Agent 自身工具（MCP / 知识库）直接处理。\n"
+                yield sse({"type": "delegation", "agent": target, "state": rej_state,
+                           "reason": f"已退回主 Agent 接管：{clean_reason[:120]}", "task_id": out["task_id"]})
+                yield sse({"type": "reasoning", "delta": rej_note})
+                fallback_reasoning.append(rej_note)
+                fallback_delegations.append({
+                    "agent": target, "task_id": out["task_id"],
+                    "state": rej_state, "reason": clean_reason[:160],
+                    "result_preview": clean_reason[:160],
+                })
+                fallback_sub_events.extend(sub_events)
+            else:
+                yield sse({"type": "delegation", "agent": target,
+                           "state": out["state"], "reason": plan["thought"] or "主 Agent 判断需要专业协作",
+                           "task_id": out["task_id"]})
+                delegations.append({"agent": target, "task_id": out["task_id"],
+                                    "state": out["state"], "reason": plan["thought"] or "主 Agent 判断需要专业协作",
+                                    "result_preview": reply[:160]})
+                # 子 Agent 生成的交付文件：A2A 任务已透传，前端发事件并持久化
+                delegation_files = list(out.get("files") or [])
+                for f in delegation_files:
+                    yield sse({"type": "file", **f})
+                # 主 Agent 综合子 Agent 结果后回复（流式输出思考+正文）
+                _sum_reason: list[str] = []
+                if out["state"] == "completed":
+                    summary_system = GENERAL_SYSTEM + "\n\n你已获得专业 Agent 的处理结果，请据此给用户一个清晰、简洁的最终回答，并说明结论来自哪个 Agent。"
+                    _sum_base, _sum_key, _sum_mid, _sum_extra, _sum_max = resolve_model_endpoint(model)
+                    _sum_reply = []
+                    ok_stream = False
+                    for _kind, _text in stream_llm(
+                        _sum_base, _sum_key, _sum_mid,
                         summary_system,
                         [{"role": "user", "content":
                           f"用户问题：{user_text}\n\n专业 Agent「{target}」的处理结果：\n{reply}\n\n请综合回复用户。"}],
-                        model=model,
-                    )
-                    reply = "" if "[mock-llm]" in raw else (raw or reply)
-            sum_reasoning_total = "".join(_sum_reason).strip()
-            _append(db, session, user_text, reply, delegations, trace_id, sum_reasoning_total,
-                    files=delegation_files, sub_events=sub_events)
-            audit(db, "orchestrator.turn", target=f"orch:{session.id}",
-                  detail={"mode": "delegation", "target": target, "task_id": out["task_id"]})
-            db.commit()
-            yield sse({"type": "done", "reply": reply, "reasoning": sum_reasoning_total,
-                       "files": delegation_files, "delegations": delegations,
-                       "sub_events": sub_events, "trace_id": trace_id,
-                       "title": session.title, "message_id": message_id})
-            return
+                        extra_body=_sum_extra,
+                        max_tokens=_sum_max,
+                    ):
+                        if canceled():
+                            break
+                        if _kind == "reasoning":
+                            _sum_reason.append(_text)
+                            yield sse({"type": "reasoning", "delta": _text})
+                        elif _kind == "content":
+                            _sum_reply.append(_text)
+                            yield sse({"type": "content", "delta": _text})
+                        elif _kind in ("usage", "done"):
+                            ok_stream = True
+                    if ok_stream and "".join(_sum_reply).strip():
+                        reply = "".join(_sum_reply)
+                    else:
+                        raw, _u, _m = ModelGateway(db).complete(
+                            summary_system,
+                            [{"role": "user", "content":
+                              f"用户问题：{user_text}\n\n专业 Agent「{target}」的处理结果：\n{reply}\n\n请综合回复用户。"}],
+                            model=model,
+                        )
+                        reply = "" if "[mock-llm]" in raw else (raw or reply)
+                sum_reasoning_total = "".join(_sum_reason).strip()
+                _append(db, session, user_text, reply, delegations, trace_id, sum_reasoning_total,
+                        files=delegation_files, sub_events=sub_events)
+                audit(db, "orchestrator.turn", target=f"orch:{session.id}",
+                      detail={"mode": "delegation", "target": target, "task_id": out["task_id"]})
+                db.commit()
+                yield sse({"type": "done", "reply": reply, "reasoning": sum_reasoning_total,
+                           "files": delegation_files, "delegations": delegations,
+                           "sub_events": sub_events, "trace_id": trace_id,
+                           "title": session.title, "message_id": message_id})
+                return
         except Exception as exc:
+            err_note = f"[委托退回] {target} 执行异常（{exc}），改为由主 Agent 自己处理。\n"
             yield sse({"type": "delegation", "agent": target, "state": "failed",
                        "reason": f"委托执行失败: {exc}", "task_id": ""})
+            yield sse({"type": "reasoning", "delta": err_note})
+            fallback_reasoning.append(err_note)
+            fallback_sub_events.extend(sub_events)
             # 委托失败不中断，继续由主 Agent 自己回答
 
     rag_block = ""
@@ -555,15 +614,14 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
 
     # 能力说明：让主 Agent 知道自己有哪些子 Agent/团队/MCP 工具，用户问能力时能如实回答
     from . import agent_store as _as, tool_registry
-    mcp_servers = _enabled_mcp_servers(db)
     _caps = _capability_block(
-        _published_agents(db),
+        db_agents,
         _as.list_teams(),
         mcp_servers=mcp_servers,
     )
 
     # 按需执行工具调用（内置工具 + MCP 工具），最多 4 步
-    reasoning_full, content_full = [], []
+    reasoning_full, content_full = list(fallback_reasoning), []
     delivered_files: list[dict] = []   # 本次运行交付的文件，随 done 事件与会话历史持久化
     tool_observations: list[dict] = []
     for _step in range(4):
@@ -646,11 +704,14 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
 
     reply = "".join(content_full).strip() or "（本次未生成内容，请重试）"
     reasoning_total = "".join(reasoning_full).strip()
-    _append(db, session, user_text, reply, [], trace_id, reasoning_total, files=delivered_files)
-    audit(db, "orchestrator.turn", target=f"orch:{session.id}", detail={"mode": "general", "delegated": False})
+    _append(db, session, user_text, reply, fallback_delegations, trace_id, reasoning_total,
+            files=delivered_files, sub_events=fallback_sub_events)
+    audit(db, "orchestrator.turn", target=f"orch:{session.id}",
+          detail={"mode": "general", "delegated": False, "fallback_from": [d["agent"] for d in fallback_delegations]})
     db.commit()
     yield sse({"type": "done", "reply": reply, "reasoning": reasoning_total,
-               "delegations": [], "files": delivered_files, "trace_id": trace_id,
+               "delegations": fallback_delegations, "sub_events": fallback_sub_events,
+               "files": delivered_files, "trace_id": trace_id,
                "title": session.title, "message_id": message_id})
 
 
@@ -693,34 +754,48 @@ def chat(db: Session, session: OrchestratorSession, user_text: str, model: str =
     trace_id = session.trace_id or a2a_service.new_trace_id()
     session.trace_id = trace_id
 
-    # 通用委托决策：主 Agent 的 LLM 自主判断委托哪个子 Agent/团队（统一走 A2A）
-    plan = _plan_delegation(db, user_text, session.history, _published_agents(db), model=model)
+    # 通用委托决策：主 Agent 的 LLM 结合自身 MCP 工具与候选 Agent/团队统筹路由（统一走 A2A）
+    mcp_servers = _enabled_mcp_servers(db)
+    db_agents = _published_agents(db)
+    plan = _plan_delegation(db, user_text, session.history, db_agents, mcp_servers=mcp_servers, model=model)
+    fallback_delegations: list[dict] = []
     if plan:
         try:
             out = _execute_delegation(db, plan["target"], plan["message"], trace_id, model=model)
-            delegations = [{"agent": plan["target"], "task_id": out["task_id"],
-                            "state": out["state"], "reason": plan["thought"],
-                            "result_preview": out["reply"][:160]}]
-            reply = out["reply"]
-            # 主 Agent 综合子 Agent 结果
-            if out["state"] == "completed":
-                raw, _u, _m = ModelGateway(db).complete(
-                    GENERAL_SYSTEM + "\n\n请综合专业 Agent 的结果，给用户简洁清晰的最终回答，并说明来源。",
-                    [{"role": "user", "content":
-                      f"用户问题：{user_text}\n\n专业 Agent「{plan['target']}」结果：\n{reply}"}],
-                )
-                reply = "" if "[mock-llm]" in raw else (raw or reply)
-            _append(db, session, user_text, reply, delegations, trace_id)
-            audit(db, "orchestrator.turn", target=f"orch:{session.id}",
-                  detail={"mode": "delegation", "target": plan["target"]})
-            db.commit()
-            return {"reply": reply, "delegations": delegations, "trace_id": trace_id}
+            reply = out["reply"] or ""
+            is_out_of_scope = "[OUT_OF_SCOPE]" in reply
+            if is_out_of_scope or out["state"] == "failed":
+                rej_state = "rejected" if is_out_of_scope else "failed"
+                clean_reason = reply.replace("[OUT_OF_SCOPE]", "").strip() or (plan["thought"] or "超出子 Agent 职责范围")
+                fallback_delegations.append({
+                    "agent": plan["target"], "task_id": out["task_id"],
+                    "state": rej_state, "reason": clean_reason[:160],
+                    "result_preview": clean_reason[:160],
+                })
+            else:
+                delegations = [{"agent": plan["target"], "task_id": out["task_id"],
+                                "state": out["state"], "reason": plan["thought"],
+                                "result_preview": reply[:160]}]
+                # 主 Agent 综合子 Agent 结果
+                if out["state"] == "completed":
+                    raw, _u, _m = ModelGateway(db).complete(
+                        GENERAL_SYSTEM + "\n\n请综合专业 Agent 的结果，给用户简洁清晰的最终回答，并说明来源。",
+                        [{"role": "user", "content":
+                          f"用户问题：{user_text}\n\n专业 Agent「{plan['target']}」结果：\n{reply}"}],
+                        model=model,
+                    )
+                    reply = "" if "[mock-llm]" in raw else (raw or reply)
+                _append(db, session, user_text, reply, delegations, trace_id)
+                audit(db, "orchestrator.turn", target=f"orch:{session.id}",
+                      detail={"mode": "delegation", "target": plan["target"]})
+                db.commit()
+                return {"reply": reply, "delegations": delegations, "trace_id": trace_id}
         except Exception:
             pass  # 委托失败则主 Agent 自己回答
 
     orch, agents = _resolve_orchestrator(db, session.agent_id)
 
-    delegations: list[dict] = []
+    delegations: list[dict] = list(fallback_delegations)
 
     # 1. 路由决策（主 Agent 定义了 system_prompt 时拼进路由系统指令）
     decision = _llm_route(db, user_text, agents, orch.system_prompt if orch else "") if agents else None
@@ -781,7 +856,6 @@ def chat(db: Session, session: OrchestratorSession, user_text: str, model: str =
     else:
         # 通用直答：主 Agent 系统指令 + 多轮对话历史 + 知识库增强 + 能力说明 + 工具调用（内置 + MCP）
         from . import tool_registry
-        mcp_servers = _enabled_mcp_servers(db)
         tool_observations: list[dict] = []
         chat_files: list[dict] = []
         for _step in range(4):
