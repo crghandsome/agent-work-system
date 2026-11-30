@@ -1,0 +1,365 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { runWaterfall } from './cordis_kernel.js';
+import { clearMountCache, inspectBundleDir, mountAgentPlugins } from './bundle_loader.js';
+
+const PORT = Number(process.env.PORT || 8095);
+const PLUGINS_DIR = path.resolve(process.env.PLUGINS_DIR || '/srv/data/artifacts/plugins');
+const STORAGE_DIR = path.resolve(process.env.STORAGE_DIR || '/srv/data/artifacts/plugin-storage');
+
+fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+fs.mkdirSync(STORAGE_DIR, { recursive: true });
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const raw = Buffer.concat(chunks).toString('utf-8').trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+function collectMountedCapabilities(mounts) {
+  const tools = [];
+  const restricted = new Set();
+  const active = [];
+  const inactive = [];
+  const errors = [];
+
+  for (const m of mounts) {
+    if (m.status === 'active' && m.host) {
+      active.push(m.key);
+      for (const t of m.host.tools) {
+        tools.push({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+          plugin_key: m.key,
+        });
+      }
+      for (const r of m.host.getRestrictedToolNames()) {
+        restricted.add(r);
+      }
+    } else if (m.status === 'inactive') {
+      inactive.push({ key: m.key, reason: m.reason || 'inactive' });
+    } else if (m.status === 'error') {
+      errors.push({ key: m.key, error: m.error || 'unknown error' });
+    }
+  }
+  return { tools, restricted_tools: [...restricted], active_plugins: active, inactive_plugins: inactive, errors };
+}
+
+function listAllBundles() {
+  if (!fs.existsSync(PLUGINS_DIR)) return [];
+  const out = [];
+  for (const entry of fs.readdirSync(PLUGINS_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(PLUGINS_DIR, entry.name);
+    try {
+      out.push(inspectBundleDir(dir));
+    } catch {
+      // skip non-bundle folders
+    }
+  }
+  return out;
+}
+
+function listenersFor(host, names) {
+  const out = [];
+  for (const n of names) {
+    const list = host.listeners.get(n);
+    if (list && list.length) out.push(...list);
+  }
+  return out;
+}
+
+async function handleHook({ agent_scope = 'default', plugins = [], hook = 'before_llm', context = {}, hook_data = {} }) {
+  const mounts = await mountAgentPlugins({
+    pluginsDir: PLUGINS_DIR,
+    storageDir: STORAGE_DIR,
+    agentScope: agent_scope,
+    plugins,
+  });
+  const caps = collectMountedCapabilities(mounts);
+  const traces = [];
+
+  if (hook === 'before_llm') {
+    let state = {
+      user_input: String(context.user_input || ''),
+      agent_id: String(context.agent_id || ''),
+      session_key: String(context.session_key || agent_scope),
+      intent: context.intent && typeof context.intent === 'object' ? { ...context.intent } : {},
+      memory: Array.isArray(context.memory) ? [...context.memory] : [],
+      retrieved_chunks: Array.isArray(context.retrieved_chunks) ? [...context.retrieved_chunks] : [],
+      injected_system: String(context.injected_system || ''),
+      skip_rag: Boolean(context.skip_rag),
+      rag_top_k: context.rag_top_k || null,
+      compressed: Boolean(context.compressed),
+      block: false,
+      block_message: '',
+    };
+
+    const sectionTexts = [];
+    for (const m of mounts) {
+      if (m.status !== 'active' || !m.host) continue;
+      const preListeners = listenersFor(m.host, ['agent/pre-step', 'before_llm']);
+      let pluginResult = { hook: 'before_llm' };
+      if (preListeners.length) {
+        const nextState = await runWaterfall(preListeners, state);
+        if (nextState.intent) state.intent = nextState.intent;
+        if (Array.isArray(nextState.memory)) state.memory = nextState.memory;
+        if (Array.isArray(nextState.retrieved_chunks)) state.retrieved_chunks = nextState.retrieved_chunks;
+        if (typeof nextState.skip_rag === 'boolean') state.skip_rag = nextState.skip_rag;
+        if (nextState.skipRag !== undefined) state.skip_rag = Boolean(nextState.skipRag);
+        if (Number.isFinite(Number(nextState.rag_top_k)) && Number(nextState.rag_top_k) > 0) {
+          state.rag_top_k = Number(nextState.rag_top_k);
+        }
+        if (Number.isFinite(Number(nextState.ragTopK)) && Number(nextState.ragTopK) > 0) {
+          state.rag_top_k = Number(nextState.ragTopK);
+        }
+        if (typeof nextState.compressed === 'boolean') state.compressed = nextState.compressed;
+        if (typeof nextState.injected_system === 'string' && nextState.injected_system !== state.injected_system) {
+          state.injected_system = nextState.injected_system;
+        }
+        if (nextState.block) {
+          state.block = true;
+          state.block_message = String(nextState.block_message || '请求已被插件拦截');
+          pluginResult = { ...pluginResult, block: true, block_message: state.block_message };
+        }
+        if (nextState.plugin_trace && typeof nextState.plugin_trace === 'object') {
+          pluginResult = { ...pluginResult, ...nextState.plugin_trace };
+        }
+      }
+
+      const assembled = await m.host.systemPrompt.assemble(state);
+      for (const sec of assembled) {
+        sectionTexts.push(sec.text);
+      }
+      if (assembled.length) {
+        pluginResult.sections = assembled.map((s) => s.name);
+      }
+      traces.push({ plugin: m.key, slot: m.slot, result: pluginResult });
+      if (state.block) break;
+    }
+
+    if (sectionTexts.length) {
+      const joined = sectionTexts.join('\n\n');
+      state.injected_system = state.injected_system ? `${state.injected_system}\n\n${joined}` : joined;
+    }
+    return { ...state, ...caps, traces };
+  }
+
+  if (hook === 'before_tool') {
+    const toolName = String(hook_data.tool || '');
+    let args = hook_data.args && typeof hook_data.args === 'object' ? { ...hook_data.args } : {};
+    let block = false;
+    let blockMessage = '';
+
+    // 1. restrict check
+    for (const m of mounts) {
+      if (m.status !== 'active' || !m.host) continue;
+      const restricted = m.host.getRestrictedToolNames([toolName]);
+      if (restricted.includes(toolName)) {
+        block = true;
+        blockMessage = `工具「${toolName}」已被插件 ${m.key} 禁用`;
+        traces.push({ plugin: m.key, slot: m.slot, result: { restricted: true, tool: toolName, block: true } });
+        break;
+      }
+      // 2. synchronous guard check
+      const gRes = m.host.runGuards({ tool: toolName, args, context });
+      if (gRes.block) {
+        block = true;
+        blockMessage = gRes.block_message;
+        traces.push({ plugin: m.key, slot: m.slot, result: { guard: true, tool: toolName, ...gRes } });
+        break;
+      }
+      // 3. tools/pre-execute waterfall
+      const preTool = listenersFor(m.host, ['tools/pre-execute', 'before_tool']);
+      if (preTool.length) {
+        const res = await runWaterfall(preTool, { tool: toolName, args, context, block: false, block_message: '' });
+        if (res.args && typeof res.args === 'object') args = res.args;
+        const tOut = { hook: 'before_tool', tool: toolName };
+        if (res.block) {
+          block = true;
+          blockMessage = String(res.block_message || `工具「${toolName}」被插件 ${m.key} 拦截`);
+          tOut.block = true;
+          tOut.block_message = blockMessage;
+        }
+        traces.push({ plugin: m.key, slot: m.slot, result: tOut });
+        if (block) break;
+      }
+    }
+    return { block, block_message: blockMessage, args, traces };
+  }
+
+  if (hook === 'after_tool') {
+    const toolName = String(hook_data.tool || '');
+    const args = hook_data.args && typeof hook_data.args === 'object' ? { ...hook_data.args } : {};
+    let observation = String(hook_data.observation || '');
+    let block = false;
+    let blockMessage = '';
+
+    for (const m of mounts) {
+      if (m.status !== 'active' || !m.host) continue;
+      const postTool = listenersFor(m.host, ['tools/post-execute', 'after_tool']);
+      if (postTool.length) {
+        const res = await runWaterfall(postTool, {
+          tool: toolName,
+          args,
+          observation,
+          context,
+          block: false,
+          block_message: '',
+        });
+        if (typeof res.observation === 'string') observation = res.observation;
+        const tOut = { hook: 'after_tool', tool: toolName };
+        if (res.redacted_count) tOut.redacted_count = res.redacted_count;
+        if (res.block) {
+          block = true;
+          blockMessage = String(res.block_message || '工具返回结果触发安全策略拦截');
+          tOut.block = true;
+          tOut.block_message = blockMessage;
+        }
+        traces.push({ plugin: m.key, slot: m.slot, result: tOut });
+      }
+      const obsListeners = listenersFor(m.host, ['tools/result']);
+      for (const fn of obsListeners) {
+        try {
+          await fn({ tool: toolName, args, observation, block, context });
+        } catch (err) {
+          console.error(`[plugin:${m.key}] tools/result error:`, err);
+        }
+      }
+      if (block) break;
+    }
+    return { block, block_message: blockMessage, observation, traces };
+  }
+
+  if (hook === 'after_llm') {
+    let answer = String(hook_data.answer || '');
+    let block = false;
+    let blockMessage = '';
+
+    for (const m of mounts) {
+      if (m.status !== 'active' || !m.host) continue;
+      const afterLlm = listenersFor(m.host, ['agent/after-llm', 'after_llm']);
+      if (afterLlm.length) {
+        const res = await runWaterfall(afterLlm, {
+          answer,
+          user_input: String(context.user_input || ''),
+          context,
+          block: false,
+          block_message: '',
+        });
+        if (typeof res.answer === 'string') answer = res.answer;
+        const tOut = { hook: 'after_llm' };
+        if (res.redacted_count) tOut.redacted_count = res.redacted_count;
+        if (res.saved !== undefined) tOut.saved = res.saved;
+        if (res.block) {
+          block = true;
+          blockMessage = String(res.block_message || '回答触发安全策略拦截');
+          tOut.block = true;
+          tOut.block_message = blockMessage;
+        }
+        traces.push({ plugin: m.key, slot: m.slot, result: tOut });
+        if (block) break;
+      }
+    }
+    return { block, block_message: blockMessage, answer, traces };
+  }
+
+  throw new Error(`Unsupported hook: ${hook}`);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+  try {
+    if (req.method === 'GET' && url.pathname === '/health') {
+      return sendJson(res, 200, {
+        status: 'ok',
+        runtime: 'dsh-cordis-node',
+        node: process.version,
+        plugins_dir: PLUGINS_DIR,
+      });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/bundles') {
+      return sendJson(res, 200, { bundles: listAllBundles() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/bundles/inspect') {
+      const body = await readJsonBody(req);
+      if (!body.dir) return sendJson(res, 422, { error: 'dir is required' });
+      return sendJson(res, 200, inspectBundleDir(String(body.dir)));
+    }
+
+    if (req.method === 'POST' && url.pathname === '/runtime/resolve-agent') {
+      const body = await readJsonBody(req);
+      const mounts = await mountAgentPlugins({
+        pluginsDir: PLUGINS_DIR,
+        storageDir: STORAGE_DIR,
+        agentScope: String(body.agent_scope || 'default'),
+        plugins: Array.isArray(body.plugins) ? body.plugins : [],
+      });
+      return sendJson(res, 200, collectMountedCapabilities(mounts));
+    }
+
+    if (req.method === 'POST' && url.pathname === '/runtime/hook') {
+      const body = await readJsonBody(req);
+      const result = await handleHook(body);
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/runtime/tool/execute') {
+      const body = await readJsonBody(req);
+      const toolName = String(body.tool_name || '');
+      if (!toolName) return sendJson(res, 422, { ok: false, error: 'tool_name is required' });
+      const mounts = await mountAgentPlugins({
+        pluginsDir: PLUGINS_DIR,
+        storageDir: STORAGE_DIR,
+        agentScope: String(body.agent_scope || 'default'),
+        plugins: Array.isArray(body.plugins) ? body.plugins : [],
+      });
+      for (const m of mounts) {
+        if (m.status !== 'active' || !m.host) continue;
+        const t = m.host.tools.find((x) => x.name === toolName);
+        if (t && typeof t.execute === 'function') {
+          const result = await t.execute(body.args || {}, {
+            agentScope: String(body.agent_scope || 'default'),
+            context: body.context || {},
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            plugin_key: m.key,
+            result: typeof result === 'string' ? result : JSON.stringify(result),
+          });
+        }
+      }
+      return sendJson(res, 404, { ok: false, error: `Plugin tool not found: ${toolName}` });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/runtime/reload') {
+      const body = await readJsonBody(req);
+      clearMountCache(body.agent_scope ? String(body.agent_scope) : '');
+      return sendJson(res, 200, { ok: true });
+    }
+
+    return sendJson(res, 404, { error: 'Not Found' });
+  } catch (err) {
+    console.error('[plugin-runtime] error:', err);
+    return sendJson(res, 500, { error: err?.message || String(err) });
+  }
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[plugin-runtime] DSH Cordis Node runtime listening on :${PORT}, plugins=${PLUGINS_DIR}`);
+});

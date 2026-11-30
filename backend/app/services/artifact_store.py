@@ -281,14 +281,78 @@ def store_plugin_dir(name: str, manifest: dict, extra_files: dict[str, str] | No
     return {"path": f"plugins/{name}", "files": list_plugin_files(name)}
 
 
-def read_plugin_manifest(name: str) -> dict | None:
-    p = plugin_dir(name) / "plugin.json"
-    if not p.exists():
+def _synthesize_manifest_from_dsh_bundle(d: Path) -> dict | None:
+    """当目录仅有原生 DSH package.json（无 plugin.json）时，解析合成规范化插件清单。"""
+    pkg_path = d / "package.json"
+    if not pkg_path.exists():
         return None
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return None
+
+    meta = {}
+    for loc_rel in ("locale/zh.json", "locale/en.json"):
+        lp = d / loc_rel
+        if lp.exists():
+            try:
+                loc = json.loads(lp.read_text(encoding="utf-8"))
+                if isinstance(loc.get("meta"), dict):
+                    meta = {**loc["meta"], **meta} if meta else loc["meta"]
+            except json.JSONDecodeError:
+                pass
+
+    dsh_cfg = pkg.get("dsh") or {}
+    aws_meta = dsh_cfg.get("aws") or {}
+    patch_cfg: dict = {}
+    patch_rel = (dsh_cfg.get("bundle") or {}).get("patch") or "./cordis.patch.yml"
+    patch_path = (d / patch_rel).resolve()
+    if str(patch_path).startswith(str(d.resolve())) and patch_path.exists():
+        try:
+            import yaml
+
+            rows = yaml.safe_load(patch_path.read_text(encoding="utf-8")) or []
+            if isinstance(rows, list):
+                for item in rows:
+                    if isinstance(item, dict) and isinstance(item.get("insert"), list):
+                        for row in item["insert"]:
+                            if isinstance(row, dict) and isinstance(row.get("config"), dict):
+                                patch_cfg = row["config"]
+                                break
+        except Exception:
+            pass
+
+    raw_name = str(pkg.get("name") or d.name)
+    derived_key = aws_meta.get("key") or raw_name.split("/")[-1].removeprefix("aws-")
+    author = pkg.get("author")
+    author_str = author.get("name", "") if isinstance(author, dict) else str(author or "")
+    return {
+        "key": derived_key or d.name,
+        "name": meta.get("title") or pkg.get("displayName") or aws_meta.get("name") or raw_name,
+        "description": meta.get("description") or pkg.get("description") or "",
+        "mechanism": aws_meta.get("mechanism") or "",
+        "extension_point": aws_meta.get("extension_point") or "WorkflowNode",
+        "slot_semantics": aws_meta.get("slot_semantics") or "single",
+        "version": str(pkg.get("version") or "1.0.0"),
+        "author": aws_meta.get("author") or author_str,
+        "source": aws_meta.get("source") or "local",
+        "source_url": aws_meta.get("source_url") or "",
+        "config": patch_cfg,
+        "config_schema": aws_meta.get("config_schema") or {},
+        "builtin": bool(aws_meta.get("builtin", False)),
+        "enabled": bool(aws_meta.get("enabled", True)),
+    }
+
+
+def read_plugin_manifest(name: str) -> dict | None:
+    d = plugin_dir(name)
+    p = d / "plugin.json"
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
+    return _synthesize_manifest_from_dsh_bundle(d)
 
 
 def write_plugin_manifest(name: str, manifest: dict) -> bool:

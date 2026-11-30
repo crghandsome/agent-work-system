@@ -473,6 +473,28 @@ def plugin_behaviors():
     return behavior_guide()
 
 
+@router.get("/plugins/runtime/health")
+def plugin_runtime_health():
+    """检查独立 Node.js Cordis 插件运行时状态。"""
+    from ..services import plugin_runtime_client
+
+    try:
+        return plugin_runtime_client.health()
+    except Exception as exc:
+        raise HTTPException(503, f"plugin-runtime 不可用: {exc}")
+
+
+@router.get("/plugins/runtime/bundles")
+def plugin_runtime_bundles():
+    """列出插件运行时扫描到的标准 DSH Bundle（含 kind / entry / icon / detail 元信息）。"""
+    from ..services import plugin_runtime_client
+
+    try:
+        return {"bundles": plugin_runtime_client.list_bundles()}
+    except Exception as exc:
+        raise HTTPException(503, f"plugin-runtime 不可用: {exc}")
+
+
 @router.delete("/plugins/{key}")
 def plugin_uninstall(key: str, db: Session = Depends(get_db)):
     """卸载插件（所有插件均可删除）。"""

@@ -1,0 +1,11 @@
+{
+  "name": "agent-wokplat-plugin-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH-compatible Cordis Host plugin runtime sidecar for agent-wokplat",
+  "main": "src/server.js",
+  "dependencies": {
+    "js-yaml": "^4.1.0"
+  }
+}

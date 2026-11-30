@@ -205,7 +205,7 @@ def _scan_plugins_sig() -> dict[str, str]:
     if not root.exists():
         return out
     for d in sorted(root.iterdir()):
-        if d.is_dir() and (d / "plugin.json").is_file():
+        if d.is_dir() and ((d / "plugin.json").is_file() or (d / "package.json").is_file()):
             out[d.name] = _dir_stat_sig(d)
     return out
 

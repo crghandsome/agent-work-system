@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     # 例：https://agent.mycompany.com 或 http://1.2.3.4:8900（不要用 localhost）
     a2a_public_base_url: str = ""
 
+    # Node.js Cordis 插件运行时 Sidecar
+    plugin_runtime_url: str = "http://plugin-runtime:8095"
+
     # Runtime
     run_max_steps: int = 8
     rag_top_k: int = 5

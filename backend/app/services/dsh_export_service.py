@@ -68,51 +68,35 @@ def build_dsh_bundle(plugin: Plugin, target_root: Path) -> dict:
     d = target_root / plugin.key
     if d.exists():
         shutil.rmtree(d)
-    (d / "locale").mkdir(parents=True, exist_ok=True)
+    d.mkdir(parents=True, exist_ok=True)
 
-    package = dsh_bundle.render_package_json(plugin)
-    (d / "package.json").write_text(json.dumps(package, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 若工作区插件目录本身已是导入/自定义的真实 DSH Bundle（无自动生成标记），直接完整复制导出
+    src_dir = artifact_store.plugin_dir(plugin.key)
+    src_index = src_dir / "index.js"
+    src_pkg = src_dir / "package.json"
+    if src_pkg.exists() and (not src_index.exists() or dsh_bundle.AUTO_GEN_MARKER not in src_index.read_text(encoding="utf-8", errors="replace")):
+        shutil.copytree(
+            src_dir,
+            d,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("plugin.json", "node_modules", ".git"),
+        )
+    else:
+        for rel, content in dsh_bundle.render_bundle_files(plugin).items():
+            target = d / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
 
     role = ROLE_MAP.get(plugin.extension_point, "workflow-node")
-    # patch 行带 config：用户可在 DSH 的 cordis 配置中覆盖 behavior 参数
-    cfg_in_patch = json.dumps(plugin.config or {}, ensure_ascii=False)
-    patch = (f"- insert:\n    - id: aws-{plugin.key}\n      name: '{bname}'\n"
-             f"      config: {cfg_in_patch}\n")
-    (d / "cordis.patch.yml").write_text(patch, encoding="utf-8")
-
-    # 真正的 DSH 插件源码：export function apply(ctx, config) + ctx.systemPrompt.section()
-    index_js = dsh_bundle.render_index_js(plugin)
-    (d / "index.js").write_text(index_js, encoding="utf-8")
-
-    locale = {
-        "meta": {
-            "title": plugin.name or plugin.key,
-            "description": plugin.description or "",
-            "detail": "README.md",
-        }
-    }
-    (d / "locale" / "en.json").write_text(json.dumps(locale, ensure_ascii=False, indent=2), encoding="utf-8")
-    (d / "locale" / "zh.json").write_text(json.dumps({
-        "meta": {"title": plugin.name or plugin.key, "description": plugin.description or ""}
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-
     behavior = (plugin.config or {}).get("behavior", "passthrough")
-    dsl = dsh_bundle.BEHAVIOR_TO_DSL.get(behavior, "passthrough")
-    readme = (f"# {plugin.name or plugin.key}\n\n{plugin.description or ''}\n\n"
-              f"## 运行机制\n\n{plugin.mechanism or '通过 system-prompt section 注入提示词。'}\n\n"
-              f"## DSH 集成\n\n- 扩展点：{plugin.extension_point}\n- behavior：{behavior}（{dsl}）\n"
-              f"- 注入方式：`ctx.systemPrompt.section()`，order 9000\n\n"
-              f"## 配置\n\n```json\n{json.dumps(plugin.config or {}, ensure_ascii=False, indent=2)}\n```\n"
-              "安装后在 DSH 的 cordis.patch.yml 中可覆盖 config。\n")
-    (d / "README.md").write_text(readme, encoding="utf-8")
-
-    icon = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-            '<rect width="24" height="24" rx="5" fill="#5b8cff"/>'
-            '<path d="M12 5v14M5 12h14" stroke="#fff" stroke-width="2"/></svg>')
-    (d / "icon.svg").write_text(icon, encoding="utf-8")
-
-    return {"key": plugin.key, "bundle": bname, "path": str(d), "role": role,
-            "behavior": behavior, "dsh_extension": "ctx.systemPrompt.section"}
+    return {
+        "key": plugin.key,
+        "bundle": bname,
+        "path": str(d),
+        "role": role,
+        "behavior": behavior,
+        "dsh_extension": "apply(ctx, config)",
+    }
 
 
 def export_plugin_to_dsh(db: Session, key: str, target_root: Path | None = None) -> dict:

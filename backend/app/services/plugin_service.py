@@ -71,10 +71,22 @@ def manifest_of(p: Plugin) -> dict:
 
 
 def sync_plugin_to_disk(db: Session, p: Plugin) -> str:
-    """把插件行写回 plugins/<key>/plugin.json（文件优先）。"""
-    from .artifact_store import store_plugin_dir
+    """把插件写回 plugins/<key>/（同时维护 plugin.json 与标准 DSH Bundle 文件集）。
 
-    info = store_plugin_dir(p.key, manifest_of(p))
+    非破坏性保护：若目录内已存在非本平台自动生成的 index.js（如从 DSH 导入或用户手写的代码），
+    仅更新 plugin.json 元数据，保留原始 index.js / cordis.patch.yml / package.json 不动。
+    """
+    from .artifact_store import plugin_dir, store_plugin_dir
+    from . import dsh_bundle
+
+    d = plugin_dir(p.key)
+    idx_file = d / "index.js"
+    preserve_custom = (
+        idx_file.exists()
+        and dsh_bundle.AUTO_GEN_MARKER not in idx_file.read_text(encoding="utf-8", errors="replace")
+    )
+    extra = None if preserve_custom else dsh_bundle.render_bundle_files(p)
+    info = store_plugin_dir(p.key, manifest_of(p), extra_files=extra)
     p.install_path = f"plugins/{p.key}"
     return info["path"]
 
