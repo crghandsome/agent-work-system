@@ -62,7 +62,7 @@ def main() -> None:
         pg.locator("#modal-ok").click()
         pg.wait_for_selector(f'.pl-card[data-key="{KEY}"]', timeout=15000)
         card_txt = pg.locator(f'.pl-card[data-key="{KEY}"]').inner_text()
-        assert "DSH 工具" in card_txt and "工具 · 1" in card_txt, card_txt
+        assert "工具插件" in card_txt and "工具 · 1" in card_txt, card_txt
         print("✓ 2. 新建 Cordis 代码插件并自动识别工具")
 
         # 3. 详情/源码 查看
@@ -103,19 +103,22 @@ def main() -> None:
         assert dl.suggested_filename.endswith(".tgz"), dl.suggested_filename
         print(f"✓ 5. 下载 .tgz 验证通过: {dl.suggested_filename}")
 
-        # 6. Agent 市场多实例 ToolProvider 挂载
+        # 6. Agent 市场纯 DSH 无槽位直接勾选挂载
         pg.locator('nav button[data-p="agents"]').first.click()
         pg.wait_for_selector("#ag-plugin-list", timeout=15000)
         pg.locator("#ag-plugin-q").fill(KEY)
         pg.wait_for_timeout(300)
         item = pg.locator("#ag-plugin-list .menu-item", has_text=KEY).first
-        assert "1工具" in item.inner_text() and "可叠加" in item.inner_text(), item.inner_text()
+        item_txt = item.inner_text()
+        assert "1工具" in item_txt and "可叠加" not in item_txt, item_txt
         item.click()
         pg.wait_for_function(
-            f"() => document.querySelector('#ag-plugins-picked')?.textContent.includes('tool:{KEY}')",
+            f"() => document.querySelector('#ag-plugins-picked')?.textContent.includes('{KEY}')",
             timeout=5000,
         )
-        print("✓ 6. Agent 市场按 tool:<key> 槽位多实例挂载验证通过")
+        picked_txt = pg.locator("#ag-plugins-picked").inner_text()
+        assert f"tool:{KEY}" not in picked_txt, picked_txt
+        print("✓ 6. Agent 市场纯 DSH 无槽位勾选挂载验证通过")
 
         # 7. 清理测试插件
         pg.locator('nav button[data-p="plugins"]').first.click()

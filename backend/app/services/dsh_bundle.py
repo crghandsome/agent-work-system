@@ -210,7 +210,7 @@ export function apply(ctx, config) {
   ctx.effect(() => {
     ctx.set('awsPlugin.' + PLUGIN_KEY, PLUGIN_META);
 
-    const offPre = typeof ctx.on === 'function' ? ctx.on('agent/pre-step', async (state, next) => {
+    const runIntent = async (state, next) => {
       const text = String(state.user_input || '').trim();
       const matched = [];
       let bestIntent = 'general';
@@ -235,6 +235,7 @@ export function apply(ctx, config) {
       }
       const confidence = bestHits ? Math.min(0.55 + 0.15 * bestHits, 0.96) : 0.4;
       const patch = {
+        _intent_done: true,
         intent: { intent: bestIntent, confidence, matched: matched.map((m) => m.intent) },
         plugin_trace: { intent: bestIntent, confidence },
       };
@@ -251,6 +252,12 @@ export function apply(ctx, config) {
         patch.injected_system = state.injected_system ? `${state.injected_system}\\n${line}` : line;
       }
       return next(patch);
+    };
+
+    const offRagBefore = typeof ctx.on === 'function' ? ctx.on('rag/before', runIntent) : null;
+    const offPre = typeof ctx.on === 'function' ? ctx.on('agent/pre-step', async (state, next) => {
+      if (state._intent_done || state.intent?.intent) return next();
+      return runIntent(state, next);
     }) : null;
 
     const dispSec = ctx.systemPrompt?.section({
@@ -262,6 +269,7 @@ export function apply(ctx, config) {
     });
 
     return () => {
+      if (typeof offRagBefore === 'function') offRagBefore();
       if (typeof offPre === 'function') offPre();
       if (typeof dispSec === 'function') dispSec();
       ctx.remove('awsPlugin.' + PLUGIN_KEY);
@@ -294,7 +302,7 @@ export function apply(ctx, config) {
   ctx.effect(() => {
     ctx.set('awsPlugin.' + PLUGIN_KEY, PLUGIN_META);
 
-    const offPre = typeof ctx.on === 'function' ? ctx.on('agent/pre-step', async (state, next) => {
+    const runCompress = async (state, next) => {
       const chunks = Array.isArray(state.retrieved_chunks) ? state.retrieved_chunks : [];
       if (!chunks.length) {
         return next({ plugin_trace: { kept: 0, before_chars: 0, after_chars: 0 } });
@@ -348,6 +356,14 @@ export function apply(ctx, config) {
         compressed: true,
         plugin_trace: { kept: out.length, before_chars: beforeTotal, after_chars: totalUsed },
       });
+    };
+
+    const offRagAfter = typeof ctx.on === 'function' ? ctx.on('rag/after', runCompress) : null;
+    const offPre = typeof ctx.on === 'function' ? ctx.on('agent/pre-step', async (state, next) => {
+      if (state.compressed || !Array.isArray(state.retrieved_chunks) || !state.retrieved_chunks.length) {
+        return next();
+      }
+      return runCompress(state, next);
     }) : null;
 
     const dispSec = ctx.systemPrompt?.section({
@@ -357,6 +373,7 @@ export function apply(ctx, config) {
     });
 
     return () => {
+      if (typeof offRagAfter === 'function') offRagAfter();
       if (typeof offPre === 'function') offPre();
       if (typeof dispSec === 'function') dispSec();
       ctx.remove('awsPlugin.' + PLUGIN_KEY);
@@ -519,9 +536,9 @@ export function apply(ctx, config) {
     const disposers = [];
 
     if (typeof ctx.on === 'function') {
-      if (hooks.has('before_llm')) {
-        disposers.push(ctx.on('agent/pre-step', async (state, next) => {
-          const r = await postWebhook(cfg, 'before_llm', {
+      const bindStepWebhook = (evName, hookTag) => {
+        disposers.push(ctx.on(evName, async (state, next) => {
+          const r = await postWebhook(cfg, hookTag, {
             user_input: state.user_input,
             intent: state.intent,
             memory: state.memory,
@@ -538,11 +555,15 @@ export function apply(ctx, config) {
           if (Array.isArray(d.memory_append)) {
             patch.memory = [...(state.memory || []), ...d.memory_append.map(String)];
           }
+          if (Array.isArray(d.retrieved_chunks)) patch.retrieved_chunks = d.retrieved_chunks;
           if (typeof d.skip_rag === 'boolean') patch.skip_rag = d.skip_rag;
           if (Number.isFinite(Number(d.rag_top_k)) && Number(d.rag_top_k) > 0) patch.rag_top_k = Number(d.rag_top_k);
           return next(patch);
         }));
-      }
+      };
+      if (hooks.has('before_rag')) bindStepWebhook('rag/before', 'before_rag');
+      if (hooks.has('after_rag')) bindStepWebhook('rag/after', 'after_rag');
+      if (hooks.has('before_llm')) bindStepWebhook('agent/pre-step', 'before_llm');
 
       if (hooks.has('before_tool')) {
         disposers.push(ctx.on('tools/pre-execute', async (payload, next) => {

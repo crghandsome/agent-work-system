@@ -2177,10 +2177,7 @@ agents: async () => {
       <div class="ag-list-view"><div class="ag-cards" id="tm-list"></div></div>
     </div>`;
 
-  await loadAgentPickers();
-  await refreshAgentList();
-  await refreshTeamCandidates();
-  await refreshTeams();
+  await Promise.all([loadAgentPickers(), refreshAgentList(), refreshTeamCandidates(), refreshTeams()]);
 },
 
 
@@ -2947,19 +2944,20 @@ window.skUpload = async () => {
 };
 
 
-/* ── 插件市场：管理（DSH 双向兼容：导入/源码/修改/打包导出/卸载）── */
-const PL_LABELS = {
-  ToolProvider:'DSH 工具', HostPlugin:'DSH Host', ClientUI:'DSH 客户端UI',
-  MemoryProvider:'记忆', ChunkingStrategy:'RAG分块', IntentRecognizer:'意图识别',
-  ContextCompressor:'上下文压缩', WorkflowNode:'工作流节点',
-};
-const PL_SEM = {single:['单槽位','acc'], pipeline:['管道','warn'], graph:['图引用','']};
+/* ── 插件市场：管理（纯 DSH Cordis 钩子驱动：无固定槽位，导入/源码/修改/打包导出/卸载）── */
 const PL_SRC_LABELS = {
   builtin:'内置', market:'市场', github:'GitHub', npm:'npm',
   local:'本地', dsh_home:'本机 DSH', upload:'上传包', agent_dialog:'对话生成',
 };
 let PLUGINS = [];
 let PLUGIN_CAT = '全部';
+
+function plCategoryOf(p) {
+  if (p.dsh_kind === 'ui-only' || p.extension_point === 'ClientUI') return '客户端 UI';
+  if (p.dsh_kind === 'mcp-bundle') return 'MCP 配置包';
+  if (Array.isArray(p.dsh_tools) && p.dsh_tools.length > 0) return '工具插件';
+  return 'Host 能力';
+}
 
 window.refreshPlugins = async () => {
   if (!document.querySelector('#pl-list')) return;
@@ -2973,7 +2971,7 @@ function renderPlugins() {
   if (bar) {
     const counts = {};
     for (const p of PLUGINS) {
-      const label = PL_LABELS[p.extension_point] || p.extension_point || '其他';
+      const label = plCategoryOf(p);
       counts[label] = (counts[label] || 0) + 1;
     }
     const chips = [{name:'全部', count:PLUGINS.length}].concat(Object.entries(counts).map(([name, count])=>({name, count})));
@@ -2984,12 +2982,13 @@ function renderPlugins() {
   }
   const box = document.querySelector('#pl-list');
   if (!box) return;
-  const list = PLUGIN_CAT === '全部' ? PLUGINS : PLUGINS.filter(p => (PL_LABELS[p.extension_point] || p.extension_point || '其他') === PLUGIN_CAT);
+  const list = PLUGIN_CAT === '全部' ? PLUGINS : PLUGINS.filter(p => plCategoryOf(p) === PLUGIN_CAT);
   if (!list.length) { box.innerHTML = '<div class="empty">暂无插件</div>'; return; }
   box.innerHTML = list.map(p => {
-    const [sl, sc] = PL_SEM[p.slot_semantics] || [p.slot_semantics, ''];
+    const cat = plCategoryOf(p);
     const src = PL_SRC_LABELS[p.source] || p.source;
     const tools = Array.isArray(p.dsh_tools) ? p.dsh_tools : [];
+    const hooks = Array.isArray(p.dsh_hooks) ? p.dsh_hooks : [];
     const mcps = Array.isArray(p.mcp_servers) ? p.mcp_servers : [];
     const iconHtml = p.has_icon
       ? `<img class="pl-ic" src="/plugins/${encodeURIComponent(p.key)}/icon" alt="" onerror="this.style.display='none'">`
@@ -2998,6 +2997,7 @@ function renderPlugins() {
     if (p.dsh_kind === 'ui-only') kindTag = `<span class="tag warn" title="仅在 DSH 桌面/Web 客户端界面生效，不注入后端 Agent 逻辑">仅限 DSH UI</span>`;
     else if (p.dsh_kind === 'mcp-bundle') kindTag = `<span class="tag ok" title="已接入 MCP: ${esc(mcps.join(', '))}">DSH MCP${mcps.length ? ' · ' + mcps.length : ''}</span>`;
     const toolTag = tools.length ? `<span class="tag acc" title="暴露工具: ${esc(tools.join(', '))}">工具 · ${tools.length}</span>` : '';
+    const hookTag = hooks.length ? `<span class="tag" title="自动注册的 Cordis 钩子: ${esc(hooks.join(', '))}">钩子 · ${esc(hooks.slice(0, 2).join(', '))}${hooks.length > 2 ? ' +' + (hooks.length - 2) : ''}</span>` : '';
     return `<div class="pl-card ${p.enabled ? '' : 'off'}" data-key="${esc(p.key)}">
       <div class="pl-head">
         ${iconHtml}
@@ -3007,12 +3007,12 @@ function renderPlugins() {
       </div>
       <div class="pl-desc">${esc(p.description || '暂无说明')}</div>
       <div class="pl-meta">
-        <span class="tag acc">${esc(PL_LABELS[p.extension_point] || p.extension_point)}</span>
-        <span class="tag ${sc}">${sl}</span>
+        <span class="tag acc">${esc(cat)}</span>
         <span class="tag">${esc(src)}</span>
         <span class="tag">v${esc(p.version)}</span>
         ${kindTag}
         ${toolTag}
+        ${hookTag}
       </div>
       <div class="pl-desc" style="min-height:0;font-size:11px;color:var(--dim)" title="key 是插件的唯一标识，程序用它引用插件；上面的名称才是显示名">
         key: ${esc(p.key)}${tools.length ? ' · ' + esc(tools.slice(0, 3).join(', ')) + (tools.length > 3 ? '…' : '') : ''}
@@ -3036,8 +3036,23 @@ window.plDownloadTgz = (key) => {
   a.remove();
 };
 window.plToggle = async (key, enabled) => {
-  try { await api(`/plugins/${key}/enabled`, {method:'PUT', headers:{'content-type':'application/json'}, body: JSON.stringify({enabled})}); await refreshPlugins(); }
-  catch (e) { toast(e.message, '操作失败'); }
+  const row = PLUGINS.find(x => x.key === key);
+  const prev = row ? row.enabled : !enabled;
+  if (row) {
+    row.enabled = Boolean(enabled);
+    _ASSET_SIG.plugins = JSON.stringify(PLUGINS);
+    renderPlugins();
+  }
+  try {
+    await api(`/plugins/${key}/enabled`, {method:'PUT', headers:{'content-type':'application/json'}, body: JSON.stringify({enabled})});
+  } catch (e) {
+    if (row) {
+      row.enabled = prev;
+      _ASSET_SIG.plugins = JSON.stringify(PLUGINS);
+      renderPlugins();
+    }
+    toast(e.message, '操作失败');
+  }
 };
 window.plUninstall = async (key) => {
   if (!(await modal({title:'卸载插件', message:`确定卸载插件「${key}」？`, confirmText:'卸载', danger:true}))) return;
@@ -3052,17 +3067,19 @@ window.plDetail = async (key) => {
     api(`/plugins/${encodeURIComponent(key)}/detail`).catch(() => ({})),
   ]);
   const tools = Array.isArray(p.dsh_tools) ? p.dsh_tools : [];
+  const hooks = Array.isArray(p.dsh_hooks) ? p.dsh_hooks : [];
   const mcps = Array.isArray(p.mcp_servers) ? p.mcp_servers : [];
   await modal({
     title: p.name, confirmText: '关闭', cancelText: '', width: '680px',
     html: `
       <div class="d" style="margin-bottom:8px">${esc(p.description || '暂无说明')}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
-        <span class="tag acc">${esc(PL_LABELS[p.extension_point]||p.extension_point)}</span>
+        <span class="tag acc">${esc(plCategoryOf(p))}</span>
         <span class="tag">${esc(PL_SRC_LABELS[p.source]||p.source)}</span>
         <span class="tag">v${esc(p.version)}</span>
         <span class="tag ok">${esc(p.dsh_kind || 'host')}</span>
         ${tools.map(t => `<span class="tag acc">工具: ${esc(t)}</span>`).join('')}
+        ${hooks.map(h => `<span class="tag">钩子: ${esc(h)}</span>`).join('')}
         ${mcps.map(m => `<span class="tag ok">MCP: ${esc(m)}</span>`).join('')}
       </div>
       <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">运行机制（如何驱动 LLM / Cordis 运行时）</div>
@@ -3083,7 +3100,7 @@ window.plEdit = async (key) => {
   const detail = await api(`/plugins/${encodeURIComponent(key)}/detail`).catch(() => ({}));
   const origJs = detail.index_js || '';
   const pubCfg = {...(p.config || {})};
-  delete pubCfg._dsh_kind; delete pubCfg._dsh_tools; delete pubCfg._mcp_servers;
+  delete pubCfg._dsh_kind; delete pubCfg._dsh_tools; delete pubCfg._dsh_hooks; delete pubCfg._dsh_sections; delete pubCfg._mcp_servers;
   const r = await modal({
     title:'修改插件（支持实时改 config 与 Cordis 源码）', confirmText:'保存并校验', cancelText:'取消', width:'680px',
     collect: {name:'#pl-e-name', description:'#pl-e-desc', mechanism:'#pl-e-mech', cfg:'#pl-e-cfg', index_js:'#pl-e-js'},
@@ -3255,6 +3272,29 @@ const CORDIS_TPL_TOOL = [
   "}",
 ].join('\n');
 
+const CORDIS_TPL_RAG = [
+  "export const inject = ['system-prompt', 'rag'];",
+  "",
+  "export function apply(ctx, config) {",
+  "  ctx.effect(() => {",
+  "    // 1. 检索前：插件代码自己订阅 rag/before，决定是否跳过或扩容 RAG",
+  "    const offBeforeRag = ctx.on('rag/before', (state, next) => {",
+  "      const text = String(state.user_input || '');",
+  "      if (text.length <= 6 && ['你好', '嗨', '在吗'].some((w) => text.includes(w))) {",
+  "        return next({ skip_rag: true, plugin_trace: { action: 'skip_rag' } });",
+  "      }",
+  "      return next({ rag_top_k: Number(config?.top_k || 8), plugin_trace: { action: 'boost_rag' } });",
+  "    });",
+  "    // 2. 检索后：插件代码自己订阅 rag/after，清洗或裁剪召回片段",
+  "    const offAfterRag = ctx.on('rag/after', (state, next) => {",
+  "      const chunks = Array.isArray(state.retrieved_chunks) ? state.retrieved_chunks.slice(0, 4) : [];",
+  "      return next({ retrieved_chunks: chunks, compressed: true, plugin_trace: { kept: chunks.length } });",
+  "    });",
+  "    return () => { offBeforeRag?.(); offAfterRag?.(); };",
+  "  });",
+  "}",
+].join('\n');
+
 const CORDIS_TPL_HOOK = [
   "export const inject = ['system-prompt'];",
   "",
@@ -3265,11 +3305,14 @@ const CORDIS_TPL_HOOK = [
   "      order: 8500,",
   "      text: String(config?.prompt || '请在回答末尾给出简洁的行动清单。'),",
   "    });",
-  "    const dispPre = ctx.on('agent/pre-step', (state) => {",
+  "    const dispPre = ctx.on('agent/pre-step', (state, next) => {",
   "      // 可读取 state.user_input 并按需注入 state.injected_system",
-  "      return state;",
+  "      return next();",
   "    });",
-  "    return () => { dispSec?.(); dispPre?.(); };",
+  "    const dispAfter = ctx.on('agent/after-llm', (payload, next) => {",
+  "      return next({ answer: String(payload.answer || '') });",
+  "    });",
+  "    return () => { dispSec?.(); dispPre?.(); dispAfter?.(); };",
   "  });",
   "}",
 ].join('\n');
@@ -3277,24 +3320,17 @@ const CORDIS_TPL_HOOK = [
 window.plCreateCordisModal = async () => {
   const pm = modal({
     title: '新建标准 DSH Cordis 代码插件', confirmText: '创建并校验', cancelText: '取消', width: '740px',
-    collect: {key:'#pl-c-key', name:'#pl-c-name', description:'#pl-c-desc', ep:'#pl-c-ep', cfg:'#pl-c-cfg', index_js:'#pl-c-js'},
-    html: `<div class="d" style="font-size:12px">提交后系统会自动生成完整 DSH Bundle（<code>package.json</code> + <code>cordis.patch.yml</code> + <code>index.js</code> + <code>locale/*.json</code>），并立即放入 Node 22 Cordis 运行时校验与自动探测暴露工具。</div>
+    collect: {key:'#pl-c-key', name:'#pl-c-name', description:'#pl-c-desc', cfg:'#pl-c-cfg', index_js:'#pl-c-js'},
+    html: `<div class="d" style="font-size:12px">完全无槽位限制：插件在哪个阶段生效（<code>rag/before</code>、<code>rag/after</code>、<code>agent/pre-step</code>、<code>tools/pre-execute</code>、<code>tools/post-execute</code>、<code>agent/after-llm</code> 或注册工具）完全由下方 <code>index.js</code> 自己注册的钩子决定。</div>
       <div class="grid2" style="margin-top:8px">
-        <div><label class="f">插件 key（小写字母/数字/连字符）</label><input id="pl-c-key" placeholder="my-dsh-tool"></div>
-        <div><label class="f">显示名称</label><input id="pl-c-name" placeholder="我的自定义工具插件"></div>
+        <div><label class="f">插件 key（小写字母/数字/连字符）</label><input id="pl-c-key" placeholder="my-dsh-plugin"></div>
+        <div><label class="f">显示名称</label><input id="pl-c-name" placeholder="我的自定义插件"></div>
       </div>
-      <div class="grid2">
-        <div><label class="f">扩展点</label>
-          <select id="pl-c-ep" style="width:100%">
-            <option value="ToolProvider">ToolProvider（DSH 工具插件）</option>
-            <option value="HostPlugin">HostPlugin（DSH Host 钩子/提示词）</option>
-          </select>
-        </div>
-        <div><label class="f">快速套用模板</label>
-          <div class="row" style="margin:0">
-            <button type="button" class="ghost" style="padding:6px 10px;font-size:12px" id="pl-c-tpl-tool">工具模板</button>
-            <button type="button" class="ghost" style="padding:6px 10px;font-size:12px" id="pl-c-tpl-hook">钩子模板</button>
-          </div>
+      <div><label class="f">快速套用模板（按插件职责自选钩子）</label>
+        <div class="row" style="margin:0">
+          <button type="button" class="ghost" style="padding:6px 10px;font-size:12px" id="pl-c-tpl-tool">工具模板 (ctx.tools.register)</button>
+          <button type="button" class="ghost" style="padding:6px 10px;font-size:12px" id="pl-c-tpl-rag">RAG 钩子模板 (rag/before &amp; after)</button>
+          <button type="button" class="ghost" style="padding:6px 10px;font-size:12px" id="pl-c-tpl-hook">对话钩子模板 (pre-step &amp; after-llm)</button>
         </div>
       </div>
       <label class="f">功能简介</label><input id="pl-c-desc" placeholder="这个插件为 Agent 提供什么能力">
@@ -3303,9 +3339,10 @@ window.plCreateCordisModal = async () => {
       <label class="f">Cordis 入口代码 index.js（ESM）</label>
       <textarea id="pl-c-js" style="min-height:220px;font-family:monospace;font-size:12px">${esc(CORDIS_TPL_TOOL)}</textarea>`,
   });
-  const bt = $('#pl-c-tpl-tool'), bh = $('#pl-c-tpl-hook');
-  if (bt) bt.onclick = () => { $('#pl-c-ep').value = 'ToolProvider'; $('#pl-c-cfg').value = '{"prefix": "你好"}'; $('#pl-c-js').value = CORDIS_TPL_TOOL; };
-  if (bh) bh.onclick = () => { $('#pl-c-ep').value = 'HostPlugin'; $('#pl-c-cfg').value = '{"prompt": "请在回答末尾给出简洁的行动清单。"}'; $('#pl-c-js').value = CORDIS_TPL_HOOK; };
+  const bt = $('#pl-c-tpl-tool'), br = $('#pl-c-tpl-rag'), bh = $('#pl-c-tpl-hook');
+  if (bt) bt.onclick = () => { $('#pl-c-cfg').value = '{"prefix": "你好"}'; $('#pl-c-js').value = CORDIS_TPL_TOOL; };
+  if (br) br.onclick = () => { $('#pl-c-cfg').value = '{"top_k": 8}'; $('#pl-c-js').value = CORDIS_TPL_RAG; };
+  if (bh) bh.onclick = () => { $('#pl-c-cfg').value = '{"prompt": "请在回答末尾给出简洁的行动清单。"}'; $('#pl-c-js').value = CORDIS_TPL_HOOK; };
   const r = await pm;
   if (!r) return;
   const key = (r.key || '').trim();
@@ -3318,12 +3355,13 @@ window.plCreateCordisModal = async () => {
       method: 'POST', headers: {'content-type': 'application/json'},
       body: JSON.stringify({
         key, name: r.name || key, description: r.description || '',
-        extension_point: r.ep || 'ToolProvider', slot_semantics: 'pipeline',
+        extension_point: 'HostPlugin', slot_semantics: 'pipeline',
         config: cfg, index_js: r.index_js, source: 'market',
       }),
     });
     const tools = created.dsh_tools || [];
-    toastQuick(`插件「${created.name}」创建成功${tools.length ? '（已发现工具: ' + tools.join(', ') + '）' : ''}`, true, 4000);
+    const hooks = created.dsh_hooks || [];
+    toastQuick(`插件「${created.name}」创建成功${tools.length ? '（工具: ' + tools.join(', ') + '）' : hooks.length ? '（钩子: ' + hooks.join(', ') + '）' : ''}`, true, 4000);
     await refreshPlugins();
   } catch (e) { toast(e.message, '创建失败'); }
 };
@@ -3335,12 +3373,12 @@ window.plDesignGuide = async () => {
     title: 'DSH 双向兼容插件设计指南', confirmText: '关闭', cancelText: '', width: '680px',
     html: `
       <div class="d" style="line-height:1.7">
-        本平台已完整复用 <b>DeepSeek Harness (DSH)</b> 的 Cordis Bundle 插件架构，支持零代码配置型插件与完整 Node 22 ESM 代码型插件：<br>
-        1. 标准目录包含 <b>package.json</b>（含 <code>dsh.bundle.patch</code>）+ <b>cordis.patch.yml</b> + <b>index.js</b>（<code>export function apply(ctx, config)</code>）+ <b>locale/*.json</b> + <b>icon.svg</b>。<br>
-        2. 可直接从本机 DSH 导入、远程拉取 GitHub/npm、上传 <code>.tgz/.zip</code>，或在本平台新建/对话生成插件并下载 <code>.tgz</code> / 同步到 DSH。<br>
-        3. Host 能力支持 <code>ctx.systemPrompt.section()</code>、<code>ctx.tools.register()/restrict()/guard()</code>、<code>ctx.storage</code> 与 4 阶段钩子（<code>agent/pre-step</code>、<code>tools/pre-execute</code>、<code>tools/post-execute</code>、<code>agent/after-llm</code>）。
+        本平台已与 <b>DeepSeek Harness (DSH)</b> 完全统一为「<b>无槽位限制、纯钩子驱动</b>」的 Cordis Bundle 架构：<br>
+        1. 插件在哪个阶段介入运行，<b>完全由 <code>index.js</code> 自己注册的钩子与能力决定</b>，Agent 组装时只需像勾选 Skill 一样直接勾选插件。<br>
+        2. 可订阅生命周期钩子：<code>rag/before</code>（检索前跳过/扩容）、<code>rag/after</code>（检索后压缩裁剪）、<code>agent/pre-step</code>（推理前记忆/拦截）、<code>tools/pre-execute</code>、<code>tools/post-execute</code>、<code>agent/after-llm</code>。<br>
+        3. 可调用能力服务：<code>ctx.systemPrompt.section({ order, text })</code>、<code>ctx.tools.register() / restrict() / guard()</code>、<code>ctx.storage</code>。
       </div>
-      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">DSH Host index.js 示例</div>
+      <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">DSH Host index.js 示例（工具 &amp; 钩子自注册）</div>
       <pre style="max-height:180px">${esc(CORDIS_TPL_TOOL)}</pre>
       <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">配置驱动 behavior（无需手写 JS 即可自动生成可运行 DSH Bundle）</div>
       ${Object.entries(behaviors).map(([b, d]) => `<div class="d" style="font-size:12px"><b>${esc(b)}</b>：${esc(d)}</div>`).join('')}`,
@@ -3354,29 +3392,20 @@ window.plInstall = async () => {
   const source = url ? 'github' : 'market';
   const r = await modal({
     title:'安装插件', confirmText:'安装', cancelText:'取消',
-    collect: {name:'#pl-i-name', desc:'#pl-i-desc', ep:'#pl-i-ep', beh:'#pl-i-beh'},
+    collect: {name:'#pl-i-name', desc:'#pl-i-desc', beh:'#pl-i-beh'},
     html: `<label class="f">显示名称</label><input id="pl-i-name" value="${esc(key)}">
       <label class="f">功能简介</label><textarea id="pl-i-desc" placeholder="这个插件能做什么"></textarea>
-      <div class="grid2">
-        <div><label class="f">扩展点</label><select id="pl-i-ep" style="width:100%">
-          <option value="WorkflowNode">WorkflowNode（通用工作流）</option>
-          <option value="HostPlugin">HostPlugin（DSH Host 钩子/提示词）</option>
-          <option value="IntentRecognizer">IntentRecognizer（意图识别）</option>
-          <option value="MemoryProvider">MemoryProvider（记忆）</option>
-          <option value="ContextCompressor">ContextCompressor（上下文压缩）</option>
-        </select></div>
-        <div><label class="f">默认运行行为</label><select id="pl-i-beh" style="width:100%">
-          <option value="inject_system">inject_system（注入提示词）</option>
-          <option value="passthrough">passthrough（透传）</option>
-          <option value="content_filter">content_filter（敏感词/脱敏）</option>
-          <option value="http_webhook">http_webhook（外部 Webhook）</option>
-        </select></div>
-      </div>`,
+      <label class="f">默认运行行为（零代码自动生成 DSH Cordis 钩子代码）</label><select id="pl-i-beh" style="width:100%">
+        <option value="inject_system">inject_system（注册 systemPrompt.section 提示词）</option>
+        <option value="passthrough">passthrough（空实现/后续自编 index.js）</option>
+        <option value="content_filter">content_filter（敏感词拦截与正则脱敏钩子）</option>
+        <option value="http_webhook">http_webhook（外部 HTTP 微服务钩子）</option>
+      </select>`,
   });
   if (!r) return;
   try {
     await api('/plugins/install', {method:'POST', headers:{'content-type':'application/json'},
-      body: JSON.stringify({key, name:r.name, description:r.desc, extension_point:r.ep || 'WorkflowNode',
+      body: JSON.stringify({key, name:r.name, description:r.desc, extension_point:'HostPlugin',
         config: r.beh ? {behavior: r.beh} : {}, source, source_url:url})});
     if (box) box.innerHTML = msg(true, `已安装插件 ${key}`);
     await refreshPlugins();
@@ -3433,56 +3462,69 @@ window.plInstallLocal = async () => {
 };
 
 
-/* ── Agent 市场：独立下拉菜单（搜索+推荐）、团队、卡片列表 ── */
+/* ── Agent 市场：纯 DSH 无槽位组装（独立下拉菜单+推荐）、团队、卡片列表 ── */
 let AG_EDIT_ID = null;       // 非空表示"重新组装"模式
 let TEAM_EDIT_ID = null;     // 非空表示"编辑团队"模式
 let AG_SKILLS = [];          // 已选 Skill
-let AG_PLUGINS = {};         // 已选插件 {slot: key}
-const SLOT_OF = {
-  MemoryProvider:'memory', ChunkingStrategy:'chunking',
-  IntentRecognizer:'intent', ContextCompressor:'compress',
-  WorkflowNode:'workflow', ToolProvider:'tool', HostPlugin:'host', ClientUI:'host',
-};
-const MULTI_SLOTS = new Set(['workflow', 'compress', 'tool', 'host']);
+let AG_PLUGINS = [];         // 已选插件 [key1, key2, ...]（纯 DSH 列表）
 
-window.loadAgentPickers = async () => {
-  const sm = document.querySelector('#ag-skill-menu'), pm = document.querySelector('#ag-plugin-menu');
-  if (!sm || !pm) return;
-  sm.innerHTML = `<input id="ag-skill-q" placeholder="搜索 Skill…" style="width:100%">
-    <div class="menu-list" id="ag-skill-list"></div>`;
-  pm.innerHTML = `<input id="ag-plugin-q" placeholder="搜索插件…" style="width:100%">
-    <div class="menu-list" id="ag-plugin-list"></div>`;
-  await refreshMenuItems();
-  $('#ag-skill-q').oninput = refreshMenuItems;
-  $('#ag-plugin-q').oninput = refreshMenuItems;
-  $('#ag-d').oninput = debounce(refreshRecommend, 500);
-};
-function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
+let _AG_PICKER_CACHE = null;
 
-async function refreshMenuItems() {
+function renderAgentMenuDom() {
   const sq = ($('#ag-skill-q')?.value || '').toLowerCase();
   const pq = ($('#ag-plugin-q')?.value || '').toLowerCase();
-  const skills = await api('/skills').catch(() => []);
-  const plugins = await api('/plugins/managed').catch(() => []);
+  const skills = _AG_PICKER_CACHE?.skills;
+  const plugins = _AG_PICKER_CACHE?.plugins;
   const sl = $('#ag-skill-list'), pl = $('#ag-plugin-list');
-  if (sl) sl.innerHTML = skills.filter(s => !sq || (s.name+s.description).toLowerCase().includes(sq))
+  if (sl && Array.isArray(skills)) sl.innerHTML = skills.filter(s => !sq || (s.name+s.description).toLowerCase().includes(sq))
     .map(s => {
       const picked = AG_SKILLS.includes(s.name);
       return `<button class="menu-item" style="${picked?'color:var(--acc);font-weight:600':''}" onclick="agAddSkill('${esc(s.name)}')">${picked?'✓ ':''}${esc(s.name)} <span class="dim">${esc((s.description||'').slice(0,40))}</span></button>`;
     }).join('')
     || '<div class="dim" style="padding:8px">无匹配 Skill</div>';
-  if (pl) pl.innerHTML = plugins.filter(p => p.enabled && (!pq || (p.key+p.name+p.description).toLowerCase().includes(pq)))
+  if (pl && Array.isArray(plugins)) pl.innerHTML = plugins.filter(p => p.enabled && (!pq || (p.key+p.name+p.description).toLowerCase().includes(pq)))
     .map(p => {
-      const base = SLOT_OF[p.extension_point] || 'workflow';
-      const isMulti = MULTI_SLOTS.has(base);
-      const slotKey = isMulti ? `${base}:${p.key}` : base;
-      const picked = AG_PLUGINS[slotKey] === p.key || AG_PLUGINS[base] === p.key;
+      const picked = AG_PLUGINS.includes(p.key);
       const tCount = (p.dsh_tools || []).length;
+      const hooks = Array.isArray(p.dsh_hooks) ? p.dsh_hooks : [];
       const uiHint = p.dsh_kind === 'ui-only' ? '<span class="tag warn" style="margin-left:4px">仅DSH UI</span>' : '';
       const toolHint = tCount ? `<span class="tag ok" style="margin-left:4px">${tCount}工具</span>` : '';
-      return `<button class="menu-item" style="${picked?'color:var(--acc);font-weight:600':''}" onclick="agAddPlugin('${esc(p.key)}','${esc(p.extension_point)}')">${picked?'✓ ':''}${esc(p.name)} <span class="tag">${esc(p.key)}</span>${toolHint}${uiHint}${isMulti?'<span class="tag acc" style="margin-left:4px">可叠加</span>':''}</button>`;
+      const hookHint = hooks.length ? `<span class="tag" style="margin-left:4px" title="${esc(hooks.join(', '))}">${esc(hooks[0])}${hooks.length > 1 ? '+' + (hooks.length - 1) : ''}</span>` : '';
+      return `<button class="menu-item" style="${picked?'color:var(--acc);font-weight:600':''}" onclick="agAddPlugin('${esc(p.key)}')">${picked?'✓ ':''}${esc(p.name)} <span class="tag">${esc(p.key)}</span>${toolHint}${hookHint}${uiHint}</button>`;
     }).join('')
     || '<div class="dim" style="padding:8px">无匹配插件</div>';
+}
+
+window.loadAgentPickers = async () => {
+  const sm = document.querySelector('#ag-skill-menu'), pm = document.querySelector('#ag-plugin-menu');
+  if (!sm || !pm) return;
+  _AG_PICKER_CACHE = {skills: null, plugins: null};
+  sm.innerHTML = `<input id="ag-skill-q" placeholder="搜索 Skill…" style="width:100%">
+    <div class="menu-list" id="ag-skill-list"></div>`;
+  pm.innerHTML = `<input id="ag-plugin-q" placeholder="搜索插件…" style="width:100%">
+    <div class="menu-list" id="ag-plugin-list"></div>`;
+  await refreshMenuItems(true);
+  $('#ag-skill-q').oninput = () => refreshMenuItems(false);
+  $('#ag-plugin-q').oninput = () => refreshMenuItems(false);
+  $('#ag-d').oninput = debounce(refreshRecommend, 500);
+};
+function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
+
+async function refreshMenuItems(forceFetch = false) {
+  if (!forceFetch && _AG_PICKER_CACHE?.skills && _AG_PICKER_CACHE?.plugins) {
+    renderAgentMenuDom();
+    return;
+  }
+  _AG_PICKER_CACHE = _AG_PICKER_CACHE || {skills: null, plugins: null};
+  const pSkills = api('/skills').catch(() => []).then(skills => {
+    if (_AG_PICKER_CACHE) _AG_PICKER_CACHE.skills = skills;
+    renderAgentMenuDom();
+  });
+  const pPlugins = api('/plugins/managed').catch(() => []).then(plugins => {
+    if (_AG_PICKER_CACHE) _AG_PICKER_CACHE.plugins = plugins;
+    renderAgentMenuDom();
+  });
+  await Promise.all([pSkills, pPlugins]);
 }
 async function refreshRecommend() {
   const desc = $('#ag-d')?.value.trim();
@@ -3492,7 +3534,7 @@ async function refreshRecommend() {
   const box = $('#ag-recommend') || (() => { const d=document.createElement('div'); d.id='ag-recommend'; d.className='recommend'; $('#ag-p').after(d); return d; })();
   box.innerHTML = `<div class="rt">根据描述推荐</div>` +
     (rs.length || rp.length ? rs.map(s=>`<button class="chip" onclick="agAddSkill('${esc(s.name)}')">+ ${esc(s.name)}</button>`).join('') +
-      rp.map(p=>`<button class="chip" onclick="agAddPlugin('${esc(p.key)}','${esc(p.extension_point)}')">+ ${esc(p.name)}</button>`).join('')
+      rp.map(p=>`<button class="chip" onclick="agAddPlugin('${esc(p.key)}')">+ ${esc(p.name)}</button>`).join('')
       : '<span class="dim">暂无匹配推荐</span>');
 }
 let AG_PLUGIN_CONFIG = {};
@@ -3500,14 +3542,12 @@ window.agAddSkill = name => {
   if (!AG_SKILLS.includes(name)) AG_SKILLS.push(name);
   renderPicked();
 };
-window.agAddPlugin = (key, ep) => {
-  const base = SLOT_OF[ep] || 'workflow';
-  const slot = MULTI_SLOTS.has(base) ? `${base}:${key}` : base;
-  AG_PLUGINS[slot] = key;
+window.agAddPlugin = (key) => {
+  if (!AG_PLUGINS.includes(key)) AG_PLUGINS.push(key);
   renderPicked();
 };
-window.agConfigPlugin = async (slot, key) => {
-  const cur = AG_PLUGIN_CONFIG[slot] || AG_PLUGIN_CONFIG[key] || {};
+window.agConfigPlugin = async (key) => {
+  const cur = AG_PLUGIN_CONFIG[key] || {};
   const r = await modal({
     title: `覆盖插件参数 · ${key}`,
     confirmText: '保存参数',
@@ -3519,8 +3559,8 @@ window.agConfigPlugin = async (slot, key) => {
   try {
     const parsed = JSON.parse((r.raw || '{}').trim() || '{}');
     if (typeof parsed !== 'object' || Array.isArray(parsed) || parsed === null) throw new Error('必须是 JSON 对象');
-    if (Object.keys(parsed).length) AG_PLUGIN_CONFIG[slot] = parsed;
-    else { delete AG_PLUGIN_CONFIG[slot]; delete AG_PLUGIN_CONFIG[key]; }
+    if (Object.keys(parsed).length) AG_PLUGIN_CONFIG[key] = parsed;
+    else delete AG_PLUGIN_CONFIG[key];
     renderPicked();
     toastQuick(`已保存 ${key} 参数覆盖`, true);
   } catch (e) { toast('JSON 格式错误：' + e.message, '保存失败'); }
@@ -3528,17 +3568,17 @@ window.agConfigPlugin = async (slot, key) => {
 function renderPicked() {
   const sp = $('#ag-skills-picked'), pp = $('#ag-plugins-picked');
   if (sp) sp.innerHTML = AG_SKILLS.map(s=>`<span class="chip on">${esc(s)} <button onclick="event.stopPropagation();agRemoveSkill('${esc(s)}')">×</button></span>`).join('');
-  if (pp) pp.innerHTML = Object.entries(AG_PLUGINS).map(([slot,k])=>{
-    const hasCfg = Boolean((AG_PLUGIN_CONFIG[slot] && Object.keys(AG_PLUGIN_CONFIG[slot]).length) || (AG_PLUGIN_CONFIG[k] && Object.keys(AG_PLUGIN_CONFIG[k]).length));
-    return `<span class="chip on">${esc(slot)}: ${esc(k)} <button title="配置该 Agent 的独立插件参数" style="font-size:11px;opacity:${hasCfg?1:0.75}" onclick="event.stopPropagation();agConfigPlugin('${esc(slot)}','${esc(k)}')">${hasCfg?'⚙已配':'⚙'}</button><button onclick="event.stopPropagation();agRemovePlugin('${esc(slot)}')">×</button></span>`;
+  if (pp) pp.innerHTML = AG_PLUGINS.map(k=>{
+    const hasCfg = Boolean(AG_PLUGIN_CONFIG[k] && Object.keys(AG_PLUGIN_CONFIG[k]).length);
+    return `<span class="chip on">${esc(k)} <button title="配置该 Agent 的独立插件参数" style="font-size:11px;opacity:${hasCfg?1:0.75}" onclick="event.stopPropagation();agConfigPlugin('${esc(k)}')">${hasCfg?'⚙已配':'⚙'}</button><button onclick="event.stopPropagation();agRemovePlugin('${esc(k)}')">×</button></span>`;
   }).join('');
   refreshMenuItems();
 }
 window.agRemoveSkill = name => { AG_SKILLS = AG_SKILLS.filter(x=>x!==name); renderPicked(); };
-window.agRemovePlugin = slot => { const k = AG_PLUGINS[slot]; delete AG_PLUGINS[slot]; delete AG_PLUGIN_CONFIG[slot]; if (k) delete AG_PLUGIN_CONFIG[k]; renderPicked(); };
+window.agRemovePlugin = key => { AG_PLUGINS = AG_PLUGINS.filter(x=>x!==key); delete AG_PLUGIN_CONFIG[key]; renderPicked(); };
 
 function resetAgentForm() {
-  AG_EDIT_ID = null; AG_SKILLS = []; AG_PLUGINS = {}; AG_PLUGIN_CONFIG = {};
+  AG_EDIT_ID = null; AG_SKILLS = []; AG_PLUGINS = []; AG_PLUGIN_CONFIG = {};
   ['ag-n','ag-d','ag-p'].forEach(id => { if ($('#'+id)) $('#'+id).value=''; });
   renderPicked();
   const rec = $('#ag-recommend'); if (rec) rec.remove();
@@ -3548,9 +3588,11 @@ function resetAgentForm() {
 }
 
 window.agCreate = async () => {
+  const pkMap = Object.fromEntries(AG_PLUGINS.map(k => [k, k]));
   const body = {
     name: $('#ag-n').value.trim(), description: $('#ag-d').value.trim(),
-    system_prompt: $('#ag-p').value, skill_keys: AG_SKILLS, plugin_keys: AG_PLUGINS,
+    system_prompt: $('#ag-p').value, skill_keys: AG_SKILLS,
+    plugins: AG_PLUGINS, plugin_keys: pkMap,
     plugin_config: AG_PLUGIN_CONFIG,
   };
   const box = $('#ag-msg');
@@ -3573,7 +3615,18 @@ window.agEdit = async (id) => {
   const a = (await api('/agents').catch(()=>[])).find(x=>x.id===id);
   if (!a) return;
   clearMsg($('#ag-msg'));
-  AG_EDIT_ID = id; AG_SKILLS = [...(a.skill_keys||[])]; AG_PLUGINS = {...(a.plugin_keys||{})}; AG_PLUGIN_CONFIG = {...(a.plugin_config||{})};
+  AG_EDIT_ID = id; AG_SKILLS = [...(a.skill_keys||[])];
+  const rawPk = a.plugin_keys || {};
+  AG_PLUGINS = [...new Set((Array.isArray(a.plugins) && a.plugins.length) ? a.plugins : Object.values(rawPk).filter(Boolean))];
+  const normCfg = {};
+  const srcCfg = a.plugin_config || {};
+  for (const [slot, k] of Object.entries(rawPk)) {
+    if (k && srcCfg[slot] && typeof srcCfg[slot] === 'object') normCfg[k] = {...(normCfg[k] || {}), ...srcCfg[slot]};
+  }
+  for (const [k, v] of Object.entries(srcCfg)) {
+    if (AG_PLUGINS.includes(k) && v && typeof v === 'object') normCfg[k] = {...(normCfg[k] || {}), ...v};
+  }
+  AG_PLUGIN_CONFIG = normCfg;
   $('#ag-n').value = a.name; $('#ag-d').value = a.description||''; $('#ag-p').value = a.system_prompt||'';
   renderPicked();
   const note = $('#ag-edit-note'); if (note) note.textContent=`正在重新组装「${a.name}」`;
@@ -3593,8 +3646,9 @@ function renderAgentListData(list) {
   const el = $('#ag-list'); if (!el) return;
   // #ag-list 本身就是 .ag-cards 网格，不要再包一层（否则卡片被挤到 1/3 宽）
   el.innerHTML = list.length ? list.map(a => {
-    const deps = a.skill_keys.map(s=>`<span class="tag acc">${esc(s)}</span>`).join(' ')
-      + Object.entries(a.plugin_keys).map(([k,v])=>`<span class="tag">${esc(k)}: ${esc(v)}</span>`).join(' ');
+    const pList = [...new Set((Array.isArray(a.plugins) && a.plugins.length) ? a.plugins : Object.values(a.plugin_keys || {}).filter(Boolean))];
+    const deps = (a.skill_keys || []).map(s=>`<span class="tag acc">${esc(s)}</span>`).join(' ')
+      + pList.map(k=>`<span class="tag">${esc(k)}</span>`).join(' ');
     return `<div class="ag-card">
       <div class="ag-head"><div class="ag-title">${esc(a.name)}</div><span class="tag">v${a.version}</span></div>
       <div class="ag-desc">${esc(a.description||'暂无介绍')}</div>

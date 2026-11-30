@@ -33,6 +33,8 @@ async function readJsonBody(req) {
 function collectMountedCapabilities(mounts) {
   const tools = [];
   const restricted = new Set();
+  const hooks = new Set();
+  const sections = new Set();
   const active = [];
   const inactive = [];
   const errors = [];
@@ -51,13 +53,29 @@ function collectMountedCapabilities(mounts) {
       for (const r of m.host.getRestrictedToolNames()) {
         restricted.add(r);
       }
+      for (const ev of m.host.listeners.keys()) {
+        hooks.add(ev);
+      }
+      if (m.host.guards?.length) hooks.add('tools/guard');
+      if (m.host.restrictions?.length) hooks.add('tools/restrict');
+      for (const sec of (m.host.sections || [])) {
+        if (sec?.name) sections.add(sec.name);
+      }
     } else if (m.status === 'inactive') {
       inactive.push({ key: m.key, reason: m.reason || 'inactive' });
     } else if (m.status === 'error') {
       errors.push({ key: m.key, error: m.error || 'unknown error' });
     }
   }
-  return { tools, restricted_tools: [...restricted], active_plugins: active, inactive_plugins: inactive, errors };
+  return {
+    tools,
+    restricted_tools: [...restricted],
+    hooks: [...hooks],
+    sections: [...sections],
+    active_plugins: active,
+    inactive_plugins: inactive,
+    errors,
+  };
 }
 
 function listAllBundles() {
@@ -84,6 +102,52 @@ function listenersFor(host, names) {
   return out;
 }
 
+function buildPreState(context, agentScope) {
+  return {
+    user_input: String(context.user_input || ''),
+    agent_id: String(context.agent_id || ''),
+    session_key: String(context.session_key || agentScope),
+    intent: context.intent && typeof context.intent === 'object' ? { ...context.intent } : {},
+    memory: Array.isArray(context.memory) ? [...context.memory] : [],
+    retrieved_chunks: Array.isArray(context.retrieved_chunks) ? [...context.retrieved_chunks] : [],
+    injected_system: String(context.injected_system || ''),
+    skip_rag: Boolean(context.skip_rag),
+    rag_top_k: context.rag_top_k || null,
+    compressed: Boolean(context.compressed),
+    _intent_done: Boolean(context._intent_done),
+    block: false,
+    block_message: '',
+  };
+}
+
+function mergePrePatch(state, nextState, pluginResult) {
+  if (nextState.intent && typeof nextState.intent === 'object') state.intent = nextState.intent;
+  if (Array.isArray(nextState.memory)) state.memory = nextState.memory;
+  if (Array.isArray(nextState.retrieved_chunks)) state.retrieved_chunks = nextState.retrieved_chunks;
+  if (typeof nextState.skip_rag === 'boolean') state.skip_rag = nextState.skip_rag;
+  if (nextState.skipRag !== undefined) state.skip_rag = Boolean(nextState.skipRag);
+  if (Number.isFinite(Number(nextState.rag_top_k)) && Number(nextState.rag_top_k) > 0) {
+    state.rag_top_k = Number(nextState.rag_top_k);
+  }
+  if (Number.isFinite(Number(nextState.ragTopK)) && Number(nextState.ragTopK) > 0) {
+    state.rag_top_k = Number(nextState.ragTopK);
+  }
+  if (typeof nextState.compressed === 'boolean') state.compressed = nextState.compressed;
+  if (typeof nextState._intent_done === 'boolean') state._intent_done = nextState._intent_done;
+  if (typeof nextState.injected_system === 'string' && nextState.injected_system !== state.injected_system) {
+    state.injected_system = nextState.injected_system;
+  }
+  if (nextState.block) {
+    state.block = true;
+    state.block_message = String(nextState.block_message || '请求已被插件拦截');
+    pluginResult.block = true;
+    pluginResult.block_message = state.block_message;
+  }
+  if (nextState.plugin_trace && typeof nextState.plugin_trace === 'object') {
+    Object.assign(pluginResult, nextState.plugin_trace);
+  }
+}
+
 async function handleHook({ agent_scope = 'default', plugins = [], hook = 'before_llm', context = {}, hook_data = {} }) {
   const mounts = await mountAgentPlugins({
     pluginsDir: PLUGINS_DIR,
@@ -94,68 +158,59 @@ async function handleHook({ agent_scope = 'default', plugins = [], hook = 'befor
   const caps = collectMountedCapabilities(mounts);
   const traces = [];
 
-  if (hook === 'before_llm') {
-    let state = {
-      user_input: String(context.user_input || ''),
-      agent_id: String(context.agent_id || ''),
-      session_key: String(context.session_key || agent_scope),
-      intent: context.intent && typeof context.intent === 'object' ? { ...context.intent } : {},
-      memory: Array.isArray(context.memory) ? [...context.memory] : [],
-      retrieved_chunks: Array.isArray(context.retrieved_chunks) ? [...context.retrieved_chunks] : [],
-      injected_system: String(context.injected_system || ''),
-      skip_rag: Boolean(context.skip_rag),
-      rag_top_k: context.rag_top_k || null,
-      compressed: Boolean(context.compressed),
-      block: false,
-      block_message: '',
-    };
-
-    const sectionTexts = [];
+  if (hook === 'before_rag' || hook === 'after_rag') {
+    const evNames = hook === 'before_rag' ? ['rag/before', 'before_rag'] : ['rag/after', 'after_rag'];
+    const state = buildPreState(context, agent_scope);
     for (const m of mounts) {
       if (m.status !== 'active' || !m.host) continue;
-      const preListeners = listenersFor(m.host, ['agent/pre-step', 'before_llm']);
-      let pluginResult = { hook: 'before_llm' };
-      if (preListeners.length) {
-        const nextState = await runWaterfall(preListeners, state);
-        if (nextState.intent) state.intent = nextState.intent;
-        if (Array.isArray(nextState.memory)) state.memory = nextState.memory;
-        if (Array.isArray(nextState.retrieved_chunks)) state.retrieved_chunks = nextState.retrieved_chunks;
-        if (typeof nextState.skip_rag === 'boolean') state.skip_rag = nextState.skip_rag;
-        if (nextState.skipRag !== undefined) state.skip_rag = Boolean(nextState.skipRag);
-        if (Number.isFinite(Number(nextState.rag_top_k)) && Number(nextState.rag_top_k) > 0) {
-          state.rag_top_k = Number(nextState.rag_top_k);
-        }
-        if (Number.isFinite(Number(nextState.ragTopK)) && Number(nextState.ragTopK) > 0) {
-          state.rag_top_k = Number(nextState.ragTopK);
-        }
-        if (typeof nextState.compressed === 'boolean') state.compressed = nextState.compressed;
-        if (typeof nextState.injected_system === 'string' && nextState.injected_system !== state.injected_system) {
-          state.injected_system = nextState.injected_system;
-        }
-        if (nextState.block) {
-          state.block = true;
-          state.block_message = String(nextState.block_message || '请求已被插件拦截');
-          pluginResult = { ...pluginResult, block: true, block_message: state.block_message };
-        }
-        if (nextState.plugin_trace && typeof nextState.plugin_trace === 'object') {
-          pluginResult = { ...pluginResult, ...nextState.plugin_trace };
-        }
-      }
-
-      const assembled = await m.host.systemPrompt.assemble(state);
-      for (const sec of assembled) {
-        sectionTexts.push(sec.text);
-      }
-      if (assembled.length) {
-        pluginResult.sections = assembled.map((s) => s.name);
-      }
+      const evListeners = listenersFor(m.host, evNames);
+      if (!evListeners.length) continue;
+      const pluginResult = { hook };
+      const nextState = await runWaterfall(evListeners, state);
+      mergePrePatch(state, nextState, pluginResult);
       traces.push({ plugin: m.key, slot: m.slot, result: pluginResult });
       if (state.block) break;
     }
+    return { ...state, ...caps, traces };
+  }
 
-    if (sectionTexts.length) {
-      const joined = sectionTexts.join('\n\n');
-      state.injected_system = state.injected_system ? `${state.injected_system}\n\n${joined}` : joined;
+  if (hook === 'before_llm') {
+    const state = buildPreState(context, agent_scope);
+    const traceByMount = new Map();
+
+    for (const m of mounts) {
+      if (m.status !== 'active' || !m.host) continue;
+      const preListeners = listenersFor(m.host, ['agent/pre-step', 'before_llm']);
+      if (!preListeners.length) continue;
+      const pluginResult = { hook: 'before_llm' };
+      const nextState = await runWaterfall(preListeners, state);
+      mergePrePatch(state, nextState, pluginResult);
+      traceByMount.set(m, pluginResult);
+      if (state.block) break;
+    }
+
+    const allSections = [];
+    if (!state.block) {
+      for (const m of mounts) {
+        if (m.status !== 'active' || !m.host) continue;
+        const assembled = await m.host.systemPrompt.assemble(state);
+        if (assembled.length) {
+          for (const sec of assembled) allSections.push(sec);
+          const pluginResult = traceByMount.get(m) || { hook: 'before_llm' };
+          pluginResult.sections = assembled.map((s) => s.name);
+          traceByMount.set(m, pluginResult);
+        }
+      }
+      if (allSections.length) {
+        allSections.sort((a, b) => (a.order ?? 5000) - (b.order ?? 5000));
+        const joined = allSections.map((s) => s.text).join('\n\n');
+        state.injected_system = state.injected_system ? `${state.injected_system}\n\n${joined}` : joined;
+      }
+    }
+
+    for (const m of mounts) {
+      const tr = traceByMount.get(m);
+      if (tr) traces.push({ plugin: m.key, slot: m.slot, result: tr });
     }
     return { ...state, ...caps, traces };
   }

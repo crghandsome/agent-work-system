@@ -269,16 +269,25 @@ def plugin_dir(name: str) -> Path:
     return plugins_root() / name
 
 
+def _write_if_changed(path: Path, content: str) -> None:
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return
+        except Exception:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
 def store_plugin_dir(name: str, manifest: dict, extra_files: dict[str, str] | None = None) -> dict:
-    """写入插件目录：plugin.json + 可选附加文件（index.js / locale/ 等）。"""
+    """写入插件目录：plugin.json + 可选附加文件（仅在内容变化时落盘，避免重复 IO）。"""
     d = plugin_dir(name)
     d.mkdir(parents=True, exist_ok=True)
-    (d / "plugin.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_if_changed(d / "plugin.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     for rel, content in (extra_files or {}).items():
-        target = d / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    return {"path": f"plugins/{name}", "files": list_plugin_files(name)}
+        _write_if_changed(d / rel, content)
+    return {"path": f"plugins/{name}"}
 
 
 def _synthesize_manifest_from_dsh_bundle(d: Path) -> dict | None:
@@ -367,8 +376,19 @@ def list_plugin_files(name: str) -> list[dict]:
     d = plugin_dir(name)
     if not d.exists():
         return []
-    return [{"path": f.relative_to(d).as_posix(), "bytes": f.stat().st_size}
-            for f in sorted(d.rglob("*")) if f.is_file()]
+    out: list[dict] = []
+    base = str(d)
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(dn for dn in dirs if dn not in ("node_modules", ".git", "__pycache__"))
+        rel_root = os.path.relpath(root, base)
+        for fn in sorted(files):
+            fp = os.path.join(root, fn)
+            rel = fn if rel_root == "." else f"{rel_root.replace(os.sep, '/')}/{fn}"
+            try:
+                out.append({"path": rel, "bytes": os.stat(fp).st_size})
+            except OSError:
+                pass
+    return out
 
 
 def delete_plugin_dir(name: str) -> bool:

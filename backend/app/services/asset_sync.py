@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -38,13 +39,24 @@ def _hash_obj(obj) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+_SKIP_SCAN_DIRS = {"node_modules", ".git", "__pycache__", ".venv", ".pytest_cache"}
+
+
 def _dir_stat_sig(d: Path) -> str:
-    """快速目录内容签名（按相对路径 + 大小 + mtime_ns），毫秒级检测文件增删改。"""
+    """快速目录内容签名（按相对路径 + 大小 + mtime_ns），跳过 node_modules/.git 提升绑定卷扫描速度。"""
     parts = []
-    for f in sorted(d.rglob("*")):
-        if f.is_file():
-            st = f.stat()
-            parts.append(f"{f.relative_to(d).as_posix()}:{st.st_size}:{st.st_mtime_ns}")
+    base = str(d)
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(dn for dn in dirs if dn not in _SKIP_SCAN_DIRS and not dn.startswith(".tmp"))
+        rel_root = os.path.relpath(root, base)
+        for fn in sorted(files):
+            fp = os.path.join(root, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            rel = fn if rel_root == "." else f"{rel_root.replace(os.sep, '/')}/{fn}"
+            parts.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
     return _hash_obj(parts)
 
 
@@ -413,11 +425,22 @@ def sync_agents(db: Session, force: bool = False) -> bool:
         return changed
 
 
-def mark_synced(domain: str, db: Session) -> None:
+def mark_synced(domain: str, db: Session, item_key: str | None = None) -> None:
     """API 写入（增/改/删）完成后调用，刷新双快照基线，防止下一次同步误判冲突。"""
     with _LOCK:
         st = _STATE.get(domain)
         if not st:
+            return
+        if domain == "plugins" and item_key and st["init"]:
+            from .artifact_store import plugin_dir
+
+            d = plugin_dir(item_key)
+            next_disk = dict(st["disk"])
+            if d.is_dir() and ((d / "plugin.json").is_file() or (d / "package.json").is_file()):
+                next_disk[item_key] = _dir_stat_sig(d)
+            else:
+                next_disk.pop(item_key, None)
+            st.update(init=True, disk=next_disk, db=_db_plugins_sig(db), ts=time.time())
             return
         if domain == "skills":
             st.update(init=True, disk=_scan_skills_sig(), db=_db_skills_sig(db), ts=time.time())

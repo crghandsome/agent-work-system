@@ -102,21 +102,17 @@ def run_all():
     )
     db.add(p_filter); db.add(p_hook); db.add(p_intent)
 
-    # ── 1. 验证 WorkflowNode 多实例叠加校验 ──
+    # ── 1. 验证纯 DSH 无槽位多插件自由组装（列表/任意多个同类型插件均可共存）──
     warns = ags.validate_assembly(
         db,
         skill_keys=[],
-        plugin_keys={"intent": "intent_keyword", "workflow:sec": "sec_filter", "workflow:hook": "ext_webhook"},
+        plugin_keys=["intent_keyword", "sec_filter", "ext_webhook"],
     )
-    assert isinstance(warns, list), "多实例 WorkflowNode 校验应通过"
+    assert isinstance(warns, list), "无槽位列表组装校验应通过"
 
-    # 单槽位禁止多实例
-    try:
-        ags.validate_assembly(db, skill_keys=[], plugin_keys={"intent:2": "intent_keyword"})
-        raise AssertionError("单槽位多实例应被拒绝")
-    except ags.AssemblyValidationError as e:
-        assert e.rule == "single-slot-multi"
-    print("✓ [Slot] WorkflowNode 多实例叠加 & 单槽位互斥校验通过")
+    warns2 = ags.validate_assembly(db, skill_keys=[], plugin_keys={"a": "intent_keyword", "b": "sec_filter", "c": "ext_webhook"})
+    assert isinstance(warns2, list), "同 Agent 多插件共存应全部允许"
+    print("✓ [Slotless] 纯 DSH 无槽位多插件自由组装校验通过")
 
     # ── 2. 启动本地 HTTP 微服务测试 http_webhook 全 4 阶段钩子 ──
     received_hooks = []

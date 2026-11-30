@@ -21,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.db import get_session_factory
 from app.models import Agent
-from app.services import agent_store, plugin_designer_service, plugin_runtime_client
+from app.plugins.builtin import PluginContext
+from app.services import agent_store, plugin_designer_service, plugin_runtime_client, run_service
 
 BASE = "http://127.0.0.1:8000"
 PLUGINS_ROOT = Path("/srv/data/artifacts/plugins")
@@ -134,19 +135,35 @@ def main() -> None:
             assert exec_v2["ok"] and json.loads(exec_v2["result"]) == {"version": "v2", "val": 21}, exec_v2
             print("CHECK 3 OK: Live PUT index_js + config hot-reloaded in Node runtime cleanly")
 
-            # 4. 组装到 Agent (tool:<key> 多实例槽位) 并同步验证 DSH 导出
+            # 4. 纯 DSH 无槽位组装到 Agent (plugins=[key]) 并同步验证 DSH 导出
             r_ag = c.post(
                 "/agents",
                 json={
                     "name": ag_name,
-                    "description": "Phase4 DSH ToolProvider Agent",
-                    "plugin_keys": {f"tool:{key}": key},
+                    "description": "Phase4 DSH Slotless Agent",
+                    "plugins": [key, "intent_keyword"],
                     "workflow": {},
                 },
             )
             assert r_ag.status_code == 200, r_ag.text
-            ag_id = r_ag.json()["id"]
-            assert r_ag.json()["plugin_keys"][f"tool:{key}"] == key
+            ag_data = r_ag.json()
+            ag_id = ag_data["id"]
+            assert ag_data["plugins"] == [key, "intent_keyword"], ag_data
+
+            # 验证内置插件自动探测到 dsh_hooks
+            managed = c.get("/plugins/managed").json()
+            ik = next(x for x in managed if x["key"] == "intent_keyword")
+            assert "rag/before" in (ik.get("dsh_hooks") or []), ik
+
+            # 验证阶段调度完全由插件自身注册的钩子决定（rag/before 跳过闲聊 RAG；未订阅 agent/pre-step 不多余注入）
+            with get_session_factory()() as db:
+                ag_obj = db.query(Agent).filter(Agent.id == ag_id).first()
+                p_ctx = PluginContext(session_key=f"{ag_name}:test", user_input="你好", agent_id=ag_obj.id)
+                pre_traces = run_service.run_pre_llm_pipeline(db, ag_obj, p_ctx, use_rag=True, force_rag=True)
+                assert p_ctx.skip_rag is True and p_ctx.intent.get("intent") == "chitchat", pre_traces
+                rag_before_plugins = [t["plugin"] for t in pre_traces if t["stage"] == "rag/before"]
+                assert rag_before_plugins == ["intent_keyword"], pre_traces
+                print("CHECK 4B OK: Hook-driven rag/before execution verified:", pre_traces)
 
             r_tgz = c.get(f"/plugins/{key}/bundle.tgz")
             assert r_tgz.status_code == 200
@@ -174,8 +191,9 @@ def main() -> None:
                 'id="pl-upload-file"',
                 'plOpenDshImport()',
                 'plCreateCordisModal()',
-                'ToolProvider',
-                'HostPlugin',
+                'plCategoryOf(',
+                'dsh_hooks',
+                'CORDIS_TPL_RAG',
                 'dshExportMcp(',
                 'bundle.tgz',
             ):

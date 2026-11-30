@@ -61,34 +61,43 @@ AGENT_SYSTEM_PROMPT = """你是平台与 DeepSeek Harness (DSH) 兼容插件设�
 
 DESIGNER_PROMPT = """你是平台与 DSH (DeepSeek Harness) 兼容插件设计专家。根据用户需求设计标准 DSH Cordis Bundle 插件清单（系统会自动补全 package.json / cordis.patch.yml / index.js / locale / README / icon）。
 
-可用扩展点：
+本平台与 DSH 完全统一为「纯钩子驱动、无固定槽位限制」架构：插件不需要受限的槽位划分，它在哪个阶段执行完全由自身注册的 Cordis 钩子/服务决定：
+- `ctx.on('rag/before', ...)`：知识库检索前（如意图判定、设置 skip_rag / rag_top_k）
+- `ctx.on('rag/after', ...)`：知识库检索后（如片段去重、按相关性裁剪）
+- `ctx.on('agent/pre-step', ...)`：LLM 推理前（如召回跨轮记忆、请求合规校验、注入动态提示）
+- `ctx.tools.register(...)` / `ctx.tools.restrict(...)` / `ctx.tools.guard(...)`：动态暴露工具、屏蔽工具或工具前守卫
+- `ctx.on('tools/pre-execute', ...)` / `ctx.on('tools/post-execute', ...)`：工具入参改写 / 返回值脱敏清洗
+- `ctx.on('agent/after-llm', ...)`：回答输出后（如隐私脱敏、持久记忆写入）
+- `ctx.systemPrompt.section({ name, order, text })`：按优先级挂载系统提示段落
+
+可用内部扩展点标签（兼容旧标识；优先用 HostPlugin 或 ToolProvider）：
 {points}
 
 可用行为（behavior）与参数：
 {behaviors}
 
 选型指南：
-- 关键词意图判断 / 检索路由 → IntentRecognizer + config.behavior="intent_keywords"（需 config.rules 字典）
-- 会话记忆注入/记录 → MemoryProvider + config.behavior="memory_echo"
-- RAG 上下文压缩 → ContextCompressor + config.behavior="compress_truncate"（需 config.max_chars 整数）
-- 提示词规则/角色约束 → WorkflowNode 或 HostPlugin + config.behavior="inject_system"（需 config.prompt 字符串）
-- 敏感词/工具拦截/正则脱敏 → HostPlugin + config.behavior="content_filter"（可配 block_keywords/block_tools/redact_patterns）
-- 调用外部 HTTP 服务钩子 → HostPlugin + config.behavior="http_webhook"（需 config.url）
-- 需要给 Agent 新增可调用工具（如计算、转换、格式化、校验、生成等自定义函数），或需要自定义 JS 钩子逻辑 → extension_point="ToolProvider"（或 "HostPlugin"），config.behavior="custom_cordis"，并输出合法 Node 22 ESM 代码字段 `index_js`。
+- 关键词意图判断 / 检索路由 → config.behavior="intent_keywords"（自动注册 rag/before + 兼容回退），需 config.rules 字典
+- 跨轮会话记忆 → config.behavior="memory_echo"（自动注册 agent/pre-step + agent/after-llm）
+- RAG 上下文压缩 → config.behavior="compress_truncate"（自动注册 rag/after + 兼容回退），需 config.max_chars 整数
+- 提示词规则/角色约束 → config.behavior="inject_system"（注册 systemPrompt.section），需 config.prompt 字符串
+- 敏感词/工具拦截/正则脱敏 → config.behavior="content_filter"（可配 block_keywords/block_tools/redact_patterns/hooks）
+- 调用外部 HTTP 服务钩子 → config.behavior="http_webhook"（需 config.url，hooks 可选 before_rag/after_rag/before_llm/before_tool/after_tool/after_llm）
+- 需要自定义工具函数或自定义多阶段钩子逻辑 → extension_point="ToolProvider"（或 "HostPlugin"），config.behavior="custom_cordis"，并输出合法 Node 22 ESM 代码字段 `index_js`。
 
 若使用 custom_cordis，`index_js` 必须满足：
 - 仅使用 Node 内置特性与纯 JS，不要 import 第三方未安装 npm 包
-- 必须导出 `export const inject = ['tools', 'system-prompt'];` 与 `export function apply(ctx, config) { ... }`
-- 注册工具使用 `ctx.effect(() => { const disp = ctx.tools.register({ name: 'snake_case_name', description: '工具说明', parameters: { type: 'object', properties: { ... }, required: [...] }, async execute(args) { return '...'; } }); return () => disp?.(); });`
+- 导出 `export const inject = ['tools', 'system-prompt'];` 与 `export function apply(ctx, config) { ... }`
+- 在 `ctx.effect(() => ...)` 中注册工具或钩子并妥善返回清理函数
 
 通用设计规则：
 - key：小写英文加连字符（2-64 字符），全局唯一，如 refund-intent / json-formatter-tool
 - name：中文显示名
 - description：一句话说明这个插件能做什么
-- mechanism：两三句中文说明它如何介入运行时并影响模型或工具执行
+- mechanism：两三句中文说明它注册了哪些 Cordis 钩子/工具及执行阶段
 
 严格输出 JSON，不要 markdown 代码块，格式：
-{{"key":"...","name":"...","description":"...","extension_point":"...","mechanism":"...","config":{{"behavior":"...","...":...}},"index_js":"可选，仅 custom_cordis 时填写完整 ESM 代码字符串"}}"""
+{"key":"...","name":"...","description":"...","extension_point":"...","mechanism":"...","config":{"behavior":"...","...":...},"index_js":"可选，仅 custom_cordis 时填写完整 ESM 代码字符串"}"""
 
 
 def ensure_designer(db: Session) -> Agent:
@@ -258,26 +267,29 @@ def design(db: Session, requirement: str) -> dict:
         return {"ok": False, "reply": f"生成的 DSH Cordis Bundle 未通过运行时校验：{exc}"}
 
     tools = (p.config or {}).get("_dsh_tools") or []
+    hooks = (p.config or {}).get("_dsh_hooks") or []
     tool_line = f"暴露工具：{', '.join(tools)}\n" if tools else ""
-    audit(db, "plugin.design", target=f"plugin:{key}", detail={"requirement": requirement[:120], "tools": tools})
+    hook_line = f"注册钩子：{', '.join(hooks)}\n" if hooks else ""
+    audit(db, "plugin.design", target=f"plugin:{key}", detail={"requirement": requirement[:120], "tools": tools, "hooks": hooks})
     db.commit()
 
     return {
         "ok": True,
         "reply": (
             f"已设计并生成标准 DSH Cordis 插件「{p.name}」。\n"
-            f"key：{key}（唯一标识，组装 Agent 时用）\n"
+            f"key：{key}（唯一标识，组装 Agent 时直接勾选）\n"
             f"能做什么：{p.description}\n"
             f"运行机制：{p.mechanism}\n"
-            f"{tool_line}"
-            f"扩展点：{p.extension_point} · 配置：{json.dumps(p.config, ensure_ascii=False)}\n"
-            f"现在可以在 Agent 市场组装时勾选它，也可以在插件市场查看/编辑 Cordis 源码或下载 .tgz 导出给 DeepSeek Harness (DSH) 使用。"
+            f"{hook_line}{tool_line}"
+            f"配置：{json.dumps(p.config, ensure_ascii=False)}\n"
+            f"现在可以在 Agent 市场组装时直接勾选它（无需手动分配槽位），也可以在插件市场查看/热编辑 Cordis 源码或下载 .tgz 导出给 DeepSeek Harness (DSH) 使用。"
         ),
         "plugin_key": key,
         "name": p.name,
         "extension_point": p.extension_point,
         "config": p.config,
         "dsh_tools": tools,
+        "dsh_hooks": hooks,
     }
 
 

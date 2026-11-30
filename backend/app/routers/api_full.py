@@ -391,8 +391,8 @@ class PluginInstallIn(BaseModel):
     name: str = ""
     description: str = ""
     mechanism: str = ""
-    extension_point: str = "WorkflowNode"
-    slot_semantics: str = "single"
+    extension_point: str = "HostPlugin"
+    slot_semantics: str = "pipeline"
     config: dict = Field(default_factory=dict)
     config_schema: dict = Field(default_factory=dict)
     index_js: str | None = None
@@ -595,7 +595,7 @@ def plugin_toggle(key: str, body: PluginToggleIn, db: Session = Depends(get_db))
         res = set_enabled(db, key, body.enabled)
     except ValueError as exc:
         raise HTTPException(404, str(exc))
-    asset_sync.mark_synced("plugins", db)
+    asset_sync.mark_synced("plugins", db, item_key=key)
     return res
 
 
@@ -623,7 +623,7 @@ def plugin_update(key: str, body: PluginUpdateIn, db: Session = Depends(get_db))
     except ValueError as exc:
         msg_str = str(exc)
         raise HTTPException(404 if "不存在" in msg_str else 422, msg_str)
-    asset_sync.mark_synced("plugins", db)
+    asset_sync.mark_synced("plugins", db, item_key=key)
     return res
 
 
@@ -719,7 +719,7 @@ def plugin_uninstall(key: str, db: Session = Depends(get_db)):
     ok = uninstall_plugin(db, key)
     if not ok:
         raise HTTPException(404, f"插件 '{key}' 不存在")
-    asset_sync.mark_synced("plugins", db)
+    asset_sync.mark_synced("plugins", db, item_key=key)
     return {"ok": True, "key": key}
 
 
@@ -728,6 +728,8 @@ def plugin_uninstall(key: str, db: Session = Depends(get_db)):
 class AgentCreateFull(AgentCreate):
     workflow: dict = Field(default_factory=dict)
     eval_set: list[dict] = Field(default_factory=list)
+    is_orchestrator: bool = False
+    sub_agents: list[str] = Field(default_factory=list, description="编排型的子 Agent 名单")
 
 
 class AgentOutFull(AgentOut):
@@ -748,7 +750,14 @@ class AgentOutFull(AgentOut):
     @classmethod
     def _lst(cls, v): return v if isinstance(v, list) else []
 
-    @field_validator("plugin_keys", "plugin_config", mode="before")
+    @field_validator("plugin_keys", mode="before")
+    @classmethod
+    def _pk_dct(cls, v):
+        if isinstance(v, list):
+            return {str(k): str(k) for k in v if k}
+        return v if isinstance(v, dict) else {}
+
+    @field_validator("plugin_config", mode="before")
     @classmethod
     def _dct(cls, v): return v if isinstance(v, dict) else {}
 
@@ -1871,13 +1880,6 @@ def orch_agents(db: Session = Depends(get_db)):
 
     asset_sync.sync_agents(db)
     return orchestrator_service.list_orchestrators_for_ui(db)
-
-
-class AgentCreateFull(AgentCreate):
-    workflow: dict = Field(default_factory=dict)
-    eval_set: list[dict] = Field(default_factory=list)
-    is_orchestrator: bool = False
-    sub_agents: list[str] = Field(default_factory=list, description="编排型的子 Agent 名单")
 
 
 # ══ 计量与审计 ══

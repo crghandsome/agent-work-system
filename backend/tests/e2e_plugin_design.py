@@ -26,7 +26,7 @@ made = [p for p in plugins if p["source"] == "agent_dialog"]
 assert made, "插件未进入市场"
 pl = made[-1]
 print("✓ 生成插件:", pl["key"], "|", pl["description"][:40])
-assert pl["extension_point"] in ("IntentRecognizer","MemoryProvider","ChunkingStrategy","ContextCompressor","WorkflowNode")
+assert pl["extension_point"] in ("IntentRecognizer","MemoryProvider","ChunkingStrategy","ContextCompressor","WorkflowNode","HostPlugin","ToolProvider")
 assert pl["mechanism"], "缺运行机制说明"
 assert pl["enabled"] is True
 print("   扩展点:", pl["extension_point"], "| 机制:", pl["mechanism"][:60])
@@ -41,7 +41,7 @@ print("✓ 新插件可被 Agent 组装引用")
 # 5. 运行时真正执行
 run = c.post(f"/agents/{a.json()['id']}/runs", json={"input": "我要退款", "use_rag": False})
 run.raise_for_status()
-st = next((x for x in run.json()["steps"] if x["step"] == "intent"), None)
+st = next((x for x in run.json()["steps"] if x["step"] in ("rag/before", "agent/pre-step", "intent")), None)
 assert st and st.get("plugin") == pl["key"], run.json()["steps"]
 print("✓ 运行时执行该插件:", st.get("result"))
 

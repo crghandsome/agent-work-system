@@ -1,7 +1,7 @@
 """Pydantic API 模型。"""
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 # ── Skill ──
@@ -59,8 +59,22 @@ class AgentCreate(BaseModel):
     system_prompt: str = ""
     model: str = ""
     skill_keys: list[str] = Field(default_factory=list)
-    plugin_keys: dict[str, str] = Field(default_factory=dict, description='槽位→插件key，如 {"memory": "memory_simple"}')
+    plugins: list[str] = Field(default_factory=list, description="挂载的插件 key 列表（纯 DSH 无槽位模式）")
+    plugin_keys: dict[str, str] | list[str] = Field(default_factory=dict, description="兼容字段；传入列表或字典均可")
     plugin_config: dict = Field(default_factory=dict)
+
+    @field_validator("plugin_keys", mode="before")
+    @classmethod
+    def _norm_pk_in(cls, v):
+        if isinstance(v, list):
+            return {str(k): str(k) for k in v if k}
+        return v if isinstance(v, dict) else {}
+
+    @model_validator(mode="after")
+    def _sync_plugins_in(self):
+        if self.plugins and not self.plugin_keys:
+            self.plugin_keys = {str(k): str(k) for k in self.plugins if k}
+        return self
 
 
 class AgentOut(BaseModel):
@@ -71,9 +85,23 @@ class AgentOut(BaseModel):
     system_prompt: str
     model: str
     skill_keys: list
+    plugins: list[str] = Field(default_factory=list)
     plugin_keys: dict
     plugin_config: dict
     status: str
+
+    @field_validator("plugin_keys", mode="before")
+    @classmethod
+    def _norm_pk_out(cls, v):
+        if isinstance(v, list):
+            return {str(k): str(k) for k in v if k}
+        return v if isinstance(v, dict) else {}
+
+    @model_validator(mode="after")
+    def _fill_plugins_out(self):
+        if not self.plugins and isinstance(self.plugin_keys, dict):
+            self.plugins = list(dict.fromkeys(str(v) for v in self.plugin_keys.values() if v))
+        return self
 
     model_config = {"from_attributes": True}
 

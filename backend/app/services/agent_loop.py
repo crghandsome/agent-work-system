@@ -91,51 +91,16 @@ def _decide(db, system: str, messages: list[dict], model: str = "", emit=None) -
 
 
 def _prepare_plugin_context(db, agent, goal: str) -> tuple[str, list[dict], object]:
-    """执行 Agent 配置的插件，产出注入 ReAct 的基础能力上下文。
+    """执行 Agent 挂载插件注册的前置 Cordis 生命周期钩子，产出注入 ReAct 的基础能力上下文。
 
-    插件提供持久化记忆/意图路由/相关性压缩/inject_system 等真实能力，与 ReAct 自主调工具互补。
-    返回 (注入到 system 的上下文文本, 插件执行轨迹, PluginContext)。
+    插件何时执行完全由自身注册的钩子（rag/before, rag/after, agent/pre-step, systemPrompt.section）决定。
     """
     from ..plugins.builtin import PluginContext
-    from . import rag_service
-    from .run_service import _apply_plugin, build_execution_plan
+    from .run_service import run_pre_llm_pipeline
 
     ctx = PluginContext(session_key=f"{agent.name}:loop", user_input=goal,
                         agent_id=agent.id, run_id="")
-    traces = []
-
-    for item in build_execution_plan(db, agent):
-        stage, key = item["stage"], item.get("key")
-        if stage == "rag" and not key:
-            # 若意图插件判定闲聊且开启 skip_rag，真正跳过无效向量检索
-            if getattr(ctx, "skip_rag", False):
-                traces.append({"stage": "rag", "plugin": "",
-                               "result": {"skipped": True, "reason": f"intent={ctx.intent.get('intent', '')}"}})
-                continue
-            try:
-                search_kw = {"query": goal}
-                if getattr(ctx, "rag_top_k", None):
-                    search_kw["top_k"] = ctx.rag_top_k
-                r = rag_service.search(**search_kw)
-                ctx.retrieved_chunks = r["hits"]
-                traces.append({"stage": "rag", "plugin": "",
-                               "result": {"hits": len(r["hits"]), "reranked": r["reranked"],
-                                          "top_k": search_kw.get("top_k", 5)}})
-            except Exception as exc:
-                traces.append({"stage": "rag", "plugin": "", "error": str(exc)})
-            continue
-        if not key:
-            continue
-        try:
-            result, _ = _apply_plugin(db, key, ctx, agent=agent, slot=item.get("slot"), hook="before_llm")
-            if not result.get("skipped"):
-                traces.append({"stage": stage, "plugin": key, "slot": item.get("slot", ""), "result": result})
-            if result.get("block"):
-                ctx._blocked = True
-                ctx._block_message = str(result.get("block_message") or "请求已被安全插件拦截")
-                break
-        except Exception as exc:
-            traces.append({"stage": stage, "plugin": key, "slot": item.get("slot", ""), "error": str(exc)})
+    traces = run_pre_llm_pipeline(db, agent, ctx, use_rag=True, force_rag=True)
 
     # 组装注入文本：意图 + 持久化记忆 + 检索（若已压缩则完整保留压缩结果）+ 插件策略指引
     parts = []

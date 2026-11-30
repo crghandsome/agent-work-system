@@ -100,6 +100,7 @@ async def lifespan(app: FastAPI):
         plugin_service.ensure_descriptions(session)  # 回填内置插件功能简介
         plugin_service.sync_all_plugins_to_disk(session)  # DB 中已有插件写回目录（迁移）
         plugin_service.rebuild_index_from_disk(session)   # 目录中有、DB 没有的插件补建索引
+        plugin_service.refresh_all_runtime_metadata(session)  # 探测插件注册的 Cordis 钩子与工具能力
         _rebuild_skills_from_disk(session)
         agent_store.rebuild_agents_from_disk(session)
         # MCP 文件优先：先从 mcp/ 目录重建 DB 索引，再恢复工具注册

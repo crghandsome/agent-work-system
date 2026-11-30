@@ -69,61 +69,78 @@ def _has_cordis_bundle(key: str) -> bool:
 
 
 def resolve_agent_mounted_plugins(db, agent: Agent | None) -> list[dict]:
-    """解析 Agent 挂载且已启用的插件列表 [{key, slot, config}]。"""
+    """解析 Agent 挂载且已启用的插件列表 [{key, slot, config}]（兼容 list 与 dict 两种写法）。"""
     if agent is None or not getattr(agent, "plugin_keys", None):
         return []
+    raw = agent.plugin_keys
+    pairs = [(str(k), str(k)) for k in raw if k] if isinstance(raw, list) else list((raw or {}).items())
     out: list[dict] = []
-    for slot, key in (agent.plugin_keys or {}).items():
+    seen_keys: set[str] = set()
+    for slot, key in pairs:
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
         cfg, enabled = _resolve_plugin_config(db, key, agent, slot=slot)
         if enabled:
             out.append({"key": key, "slot": slot, "config": cfg})
     return out
 
 
+def _context_payload(ctx, agent_scope: str) -> dict:
+    return {
+        "user_input": getattr(ctx, "user_input", ""),
+        "agent_id": getattr(ctx, "agent_id", ""),
+        "session_key": getattr(ctx, "session_key", "") or agent_scope,
+        "intent": getattr(ctx, "intent", {}) or {},
+        "memory": list(getattr(ctx, "memory", []) or []),
+        "retrieved_chunks": list(getattr(ctx, "retrieved_chunks", []) or []),
+        "injected_system": getattr(ctx, "injected_system", "") or "",
+        "skip_rag": bool(getattr(ctx, "skip_rag", False)),
+        "rag_top_k": getattr(ctx, "rag_top_k", None),
+        "compressed": bool(getattr(ctx, "compressed", False)),
+        "_intent_done": bool(getattr(ctx, "_intent_done", False)),
+    }
+
+
+def _apply_node_context_result(ctx, res: dict) -> None:
+    if isinstance(res.get("intent"), dict) and res["intent"]:
+        ctx.intent = res["intent"]
+    if isinstance(res.get("memory"), list):
+        ctx.memory = res["memory"]
+    if isinstance(res.get("retrieved_chunks"), list):
+        ctx.retrieved_chunks = res["retrieved_chunks"]
+    if isinstance(res.get("injected_system"), str):
+        ctx.injected_system = res["injected_system"]
+    if isinstance(res.get("skip_rag"), bool):
+        ctx.skip_rag = res["skip_rag"]
+    if res.get("rag_top_k"):
+        ctx.rag_top_k = int(res.get("rag_top_k"))
+    if isinstance(res.get("compressed"), bool):
+        ctx.compressed = res["compressed"]
+    if isinstance(res.get("_intent_done"), bool):
+        ctx._intent_done = res["_intent_done"]
+
+
 def _apply_plugin(db, key: str, ctx, agent: Agent | None = None, *,
                   slot: str | None = None, hook: str = "before_llm",
                   hook_data: dict | None = None) -> tuple[dict, bool]:
-    """执行插件：优先经由 Node.js Cordis Sidecar (plugin-runtime) 运行标准 DSH Bundle，
-    未配 Bundle 或 Sidecar 不可用时无缝回退 Python 内置类/配置驱动执行器。"""
+    """执行单个插件（兼容直接测试或降级回退调用）：优先经 Node Cordis，不可用时回退 Python 执行器。"""
     cfg, enabled = _resolve_plugin_config(db, key, agent, slot=slot)
     if not enabled:
         return {"skipped": True, "reason": f"插件 {key} 已停用"}, key in PLUGIN_REGISTRY
 
-    if hook == "before_llm" and _has_cordis_bundle(key):
+    if hook in ("before_rag", "after_rag", "before_llm") and _has_cordis_bundle(key):
         try:
             from . import plugin_runtime_client
 
+            scope = agent_scope_of(agent, ctx)
             res = plugin_runtime_client.run_hook(
-                agent_scope_of(agent, ctx),
+                scope,
                 [{"key": key, "slot": slot or key, "config": cfg}],
-                "before_llm",
-                context={
-                    "user_input": getattr(ctx, "user_input", ""),
-                    "agent_id": getattr(ctx, "agent_id", ""),
-                    "session_key": getattr(ctx, "session_key", ""),
-                    "intent": getattr(ctx, "intent", {}),
-                    "memory": getattr(ctx, "memory", []),
-                    "retrieved_chunks": getattr(ctx, "retrieved_chunks", []),
-                    "injected_system": getattr(ctx, "injected_system", ""),
-                    "skip_rag": bool(getattr(ctx, "skip_rag", False)),
-                    "rag_top_k": getattr(ctx, "rag_top_k", None),
-                    "compressed": bool(getattr(ctx, "compressed", False)),
-                },
+                hook,
+                context=_context_payload(ctx, scope),
             )
-            if isinstance(res.get("intent"), dict) and res["intent"]:
-                ctx.intent = res["intent"]
-            if isinstance(res.get("memory"), list):
-                ctx.memory = res["memory"]
-            if isinstance(res.get("retrieved_chunks"), list):
-                ctx.retrieved_chunks = res["retrieved_chunks"]
-            if isinstance(res.get("injected_system"), str):
-                ctx.injected_system = res["injected_system"]
-            if isinstance(res.get("skip_rag"), bool):
-                ctx.skip_rag = res["skip_rag"]
-            if res.get("rag_top_k"):
-                ctx.rag_top_k = int(res["rag_top_k"])
-            if isinstance(res.get("compressed"), bool):
-                ctx.compressed = res["compressed"]
+            _apply_node_context_result(ctx, res)
             tr_res = dict((res.get("traces") or [{}])[0].get("result") or {})
             tr_res["runtime"] = "dsh-cordis-node"
             if res.get("block"):
@@ -143,72 +160,46 @@ def _apply_plugin(db, key: str, ctx, agent: Agent | None = None, *,
     return {"error": f"插件 {key} 不可用"}, False
 
 
-def run_lifecycle_hook(db, agent: Agent, ctx: PluginContext, hook: str,
-                       hook_data: dict | None = None) -> tuple[dict, list[dict]]:
-    """执行指定生命周期钩子（before_tool / after_tool / after_llm）。
-
-    返回 (merged_state, traces)：
-    - before_tool: merged_state 含 block, block_message, args
-    - after_tool : merged_state 含 block, block_message, observation
-    - after_llm  : merged_state 含 block, block_message, answer
-    """
+def _py_exec_fallback(db, agent: Agent, ctx, items: list[dict], *, hook: str,
+                      hook_data: dict | None = None, stage_label: str | None = None) -> tuple[dict, list[dict]]:
+    """无 Cordis Bundle 目录或 Sidecar 离线时的 Python 回退执行链。"""
     state = dict(hook_data or {})
     state.setdefault("block", False)
     state.setdefault("block_message", "")
     traces: list[dict] = []
+    stage = stage_label or hook
 
-    for slot, key in (agent.plugin_keys or {}).items():
-        cfg, enabled = _resolve_plugin_config(db, key, agent, slot=slot)
-        if not enabled:
-            continue
-
-        # 0. 标准 DSH Cordis Bundle 优先经 plugin-runtime 执行
-        if _has_cordis_bundle(key):
+    for item in items:
+        key, slot, cfg = item["key"], item["slot"], item["config"]
+        if hook == "before_llm":
             try:
-                from . import plugin_runtime_client
-
-                res = plugin_runtime_client.run_hook(
-                    agent_scope_of(agent, ctx),
-                    [{"key": key, "slot": slot, "config": cfg}],
-                    hook,
-                    context={
-                        "user_input": getattr(ctx, "user_input", ""),
-                        "agent_id": getattr(ctx, "agent_id", ""),
-                        "session_key": getattr(ctx, "session_key", ""),
-                    },
-                    hook_data=state,
-                )
-                if hook == "before_tool" and isinstance(res.get("args"), dict):
-                    state["args"] = res["args"]
-                if hook == "after_tool" and isinstance(res.get("observation"), str):
-                    state["observation"] = res["observation"]
-                if hook == "after_llm" and isinstance(res.get("answer"), str):
-                    state["answer"] = res["answer"]
-                r_traces = res.get("traces") or []
-                if r_traces or res.get("block"):
-                    tr_res = dict((r_traces[0] if r_traces else {}).get("result") or {})
-                    tr_res["runtime"] = "dsh-cordis-node"
-                    traces.append({"stage": hook, "plugin": key, "slot": slot, "result": tr_res})
+                if key in PLUGIN_REGISTRY:
+                    res = PLUGIN_REGISTRY[key].apply(ctx, cfg)
+                else:
+                    p = plugin_runner.resolve(db, key)
+                    if not p or "before_llm" not in plugin_runner.configured_hooks(cfg):
+                        continue
+                    res = plugin_runner.execute(p, ctx, cfg, hook="before_llm")
+                if not res.get("skipped"):
+                    traces.append({"stage": stage, "plugin": key, "slot": slot, "result": res})
                 if res.get("block"):
                     state["block"] = True
                     state["block_message"] = str(res.get("block_message") or "请求已被安全插件拦截")
                     break
-                continue
-            except Exception:
-                pass
+            except Exception as exc:
+                traces.append({"stage": stage, "plugin": key, "slot": slot, "error": str(exc)})
+            continue
 
-        # 1. 回退：内置插件后置钩子（如 MemoryPlugin.after_run）
         if key in PLUGIN_REGISTRY:
             plugin_obj = PLUGIN_REGISTRY[key]
             if hook == "after_llm" and hasattr(plugin_obj, "after_run"):
                 try:
                     res = plugin_obj.after_run(ctx, str(state.get("answer") or ""), cfg)
-                    traces.append({"stage": hook, "plugin": key, "slot": slot, "result": res})
+                    traces.append({"stage": stage, "plugin": key, "slot": slot, "result": res})
                 except Exception as exc:
-                    traces.append({"stage": hook, "plugin": key, "slot": slot, "error": str(exc)})
+                    traces.append({"stage": stage, "plugin": key, "slot": slot, "error": str(exc)})
             continue
 
-        # 2. 回退：用户配置插件 / http_webhook / content_filter
         if hook not in plugin_runner.configured_hooks(cfg):
             continue
         p = plugin_runner.resolve(db, key)
@@ -218,7 +209,7 @@ def run_lifecycle_hook(db, agent: Agent, ctx: PluginContext, hook: str,
             res = plugin_runner.execute(p, ctx, cfg, hook=hook, hook_data=state)
             if res.get("skipped"):
                 continue
-            traces.append({"stage": hook, "plugin": key, "slot": slot, "result": res})
+            traces.append({"stage": stage, "plugin": key, "slot": slot, "result": res})
             if hook == "before_tool" and isinstance(res.get("args"), dict):
                 state["args"] = res["args"]
             if hook == "after_tool" and isinstance(res.get("observation"), str):
@@ -230,7 +221,196 @@ def run_lifecycle_hook(db, agent: Agent, ctx: PluginContext, hook: str,
                 state["block_message"] = str(res.get("block_message") or "请求已被安全插件拦截")
                 break
         except Exception as exc:
-            traces.append({"stage": hook, "plugin": key, "slot": slot, "error": str(exc)})
+            traces.append({"stage": stage, "plugin": key, "slot": slot, "error": str(exc)})
+
+    return state, traces
+
+
+def _run_cordis_stage(agent: Agent, ctx, cordis_mounted: list[dict], hook: str, stage_label: str) -> tuple[bool, list[dict]]:
+    """批量在 plugin-runtime 执行一个 Cordis 前置阶段（before_rag / after_rag / before_llm）。"""
+    if not cordis_mounted:
+        return True, []
+    from . import plugin_runtime_client
+
+    scope = agent_scope_of(agent, ctx)
+    res = plugin_runtime_client.run_hook(
+        scope,
+        cordis_mounted,
+        hook,
+        context=_context_payload(ctx, scope),
+    )
+    _apply_node_context_result(ctx, res)
+    traces: list[dict] = []
+    for tr in (res.get("traces") or []):
+        tr_res = dict(tr.get("result") or {})
+        tr_res["runtime"] = "dsh-cordis-node"
+        traces.append({
+            "stage": stage_label,
+            "plugin": tr.get("plugin", ""),
+            "slot": tr.get("slot", ""),
+            "result": tr_res,
+        })
+    if res.get("block"):
+        ctx._blocked = True
+        ctx._block_message = str(res.get("block_message") or "请求已被安全插件拦截")
+    return True, traces
+
+
+def run_pre_llm_pipeline(
+    db: Session,
+    agent: Agent,
+    ctx: PluginContext,
+    *,
+    use_rag: bool = True,
+    force_rag: bool = True,
+) -> list[dict]:
+    """纯钩子驱动的前置生命周期管线：
+      1. rag/before     (before_rag) — 由注册了 `rag/before` 的插件自决定执行
+      2. rag                         — 向量检索（遵循 skip_rag / rag_top_k）
+      3. rag/after      (after_rag)  — 若有召回片段，由注册了 `rag/after` 的插件自决定执行
+      4. agent/pre-step (before_llm) — 由注册了 `agent/pre-step` 或 `systemPrompt.section` 的插件自决定执行
+    """
+    mounted = resolve_agent_mounted_plugins(db, agent)
+    cordis_mounted = [m for m in mounted if _has_cordis_bundle(m["key"])]
+    py_mounted = [m for m in mounted if not _has_cordis_bundle(m["key"])]
+    traces: list[dict] = []
+
+    def _effective_ep(k: str) -> str:
+        p = PLUGIN_REGISTRY.get(k)
+        if p:
+            return getattr(p, "extension_point", "")
+        row = plugin_runner.resolve(db, k)
+        return row.extension_point if row else ""
+
+    cordis_alive = bool(cordis_mounted)
+    if cordis_alive:
+        try:
+            _, tr1 = _run_cordis_stage(agent, ctx, cordis_mounted, "before_rag", "rag/before")
+            traces.extend(tr1)
+            if getattr(ctx, "_blocked", False):
+                return traces
+        except Exception:
+            cordis_alive = False
+            py_mounted = mounted
+
+    if not cordis_alive or py_mounted:
+        py_intent = [m for m in py_mounted if _effective_ep(m["key"]) == "IntentRecognizer"]
+        st1, tr1 = _py_exec_fallback(db, agent, ctx, py_intent, hook="before_llm", stage_label="rag/before")
+        traces.extend(tr1)
+        if st1.get("block"):
+            ctx._blocked = True
+            ctx._block_message = str(st1.get("block_message") or "请求已被安全插件拦截")
+            return traces
+
+    if getattr(ctx, "skip_rag", False):
+        traces.append({"stage": "rag", "plugin": "",
+                       "result": {"skipped": True, "reason": f"intent={ctx.intent.get('intent', '')}"}})
+    elif force_rag or use_rag or (getattr(ctx, "intent", None) or {}).get("intent") in ("search_knowledge",):
+        try:
+            search_kw = {"query": ctx.user_input}
+            if getattr(ctx, "rag_top_k", None):
+                search_kw["top_k"] = ctx.rag_top_k
+            r = rag_service.search(**search_kw)
+            ctx.retrieved_chunks = r["hits"]
+            traces.append({
+                "stage": "rag", "plugin": "",
+                "result": {"hits": len(r["hits"]), "reranked": r["reranked"],
+                           "top_k": search_kw.get("top_k", 5)},
+            })
+        except Exception as exc:
+            traces.append({"stage": "rag", "plugin": "", "error": str(exc)})
+
+    if getattr(ctx, "retrieved_chunks", None):
+        if cordis_alive:
+            try:
+                _, tr3 = _run_cordis_stage(agent, ctx, cordis_mounted, "after_rag", "rag/after")
+                traces.extend(tr3)
+                if getattr(ctx, "_blocked", False):
+                    return traces
+            except Exception:
+                cordis_alive = False
+                py_mounted = mounted
+        if not cordis_alive or py_mounted:
+            py_comp = [m for m in py_mounted if _effective_ep(m["key"]) == "ContextCompressor"]
+            st3, tr3 = _py_exec_fallback(db, agent, ctx, py_comp, hook="before_llm", stage_label="rag/after")
+            traces.extend(tr3)
+            if st3.get("block"):
+                ctx._blocked = True
+                ctx._block_message = str(st3.get("block_message") or "请求已被安全插件拦截")
+                return traces
+
+    if cordis_alive:
+        try:
+            _, tr4 = _run_cordis_stage(agent, ctx, cordis_mounted, "before_llm", "agent/pre-step")
+            traces.extend(tr4)
+            if getattr(ctx, "_blocked", False):
+                return traces
+        except Exception:
+            cordis_alive = False
+            py_mounted = mounted
+
+    if not cordis_alive or py_mounted:
+        handled = {"IntentRecognizer", "ContextCompressor"}
+        py_rest = [m for m in py_mounted if _effective_ep(m["key"]) not in handled]
+        st4, tr4 = _py_exec_fallback(db, agent, ctx, py_rest, hook="before_llm", stage_label="agent/pre-step")
+        traces.extend(tr4)
+        if st4.get("block"):
+            ctx._blocked = True
+            ctx._block_message = str(st4.get("block_message") or "请求已被安全插件拦截")
+
+    return traces
+
+
+def run_lifecycle_hook(db, agent: Agent, ctx: PluginContext, hook: str,
+                       hook_data: dict | None = None) -> tuple[dict, list[dict]]:
+    """批量执行指定生命周期钩子（before_tool / after_tool / after_llm）。"""
+    state = dict(hook_data or {})
+    state.setdefault("block", False)
+    state.setdefault("block_message", "")
+    traces: list[dict] = []
+
+    mounted = resolve_agent_mounted_plugins(db, agent)
+    cordis_mounted = [m for m in mounted if _has_cordis_bundle(m["key"])]
+    py_mounted = [m for m in mounted if not _has_cordis_bundle(m["key"])]
+
+    if cordis_mounted:
+        try:
+            from . import plugin_runtime_client
+
+            scope = agent_scope_of(agent, ctx)
+            res = plugin_runtime_client.run_hook(
+                scope,
+                cordis_mounted,
+                hook,
+                context=_context_payload(ctx, scope),
+                hook_data=state,
+            )
+            if hook == "before_tool" and isinstance(res.get("args"), dict):
+                state["args"] = res["args"]
+            if hook == "after_tool" and isinstance(res.get("observation"), str):
+                state["observation"] = res["observation"]
+            if hook == "after_llm" and isinstance(res.get("answer"), str):
+                state["answer"] = res["answer"]
+            for tr in (res.get("traces") or []):
+                tr_res = dict(tr.get("result") or {})
+                tr_res["runtime"] = "dsh-cordis-node"
+                traces.append({
+                    "stage": hook,
+                    "plugin": tr.get("plugin", ""),
+                    "slot": tr.get("slot", ""),
+                    "result": tr_res,
+                })
+            if res.get("block"):
+                state["block"] = True
+                state["block_message"] = str(res.get("block_message") or "请求已被安全插件拦截")
+                return state, traces
+        except Exception:
+            py_mounted = mounted
+
+    if py_mounted:
+        st_py, tr_py = _py_exec_fallback(db, agent, ctx, py_mounted, hook=hook, hook_data=state)
+        state.update(st_py)
+        traces.extend(tr_py)
 
     return state, traces
 
@@ -241,56 +421,17 @@ def run_after_hooks(db, agent: Agent, ctx: PluginContext, answer: str) -> list[d
     return traces
 
 
-# 扩展点 → 自动执行的生命周期阶段（顺序即执行顺序）
-EP_STAGE = {
-    "IntentRecognizer": "intent",
-    "ContextCompressor": "compress",
-    "MemoryProvider": "memory",
-    "WorkflowNode": "workflow_node",
-    "ToolProvider": "workflow_node",
-    "HostPlugin": "workflow_node",
-}
-AUTO_STAGES = ["intent", "rag", "compress", "memory", "workflow_node", "llm"]
-
-
-def _effective_ep(db, key: str) -> str:
-    """取插件扩展点：内置查注册表，用户插件查 DB。"""
-    p = PLUGIN_REGISTRY.get(key)
-    if p:
-        return getattr(p, "extension_point", "")
-    row = plugin_runner.resolve(db, key)
-    return row.extension_point if row else ""
-
-
-def build_execution_plan(db: Session, agent: Agent) -> list[dict]:
-    """按扩展点自动生成执行计划；workflow.steps 仅用于高级手动排序。
-
-    返回 [{"stage": str, "key": str|None, "ep": str}, ...]
-    """
-    plugins = []
-    for slot, key in (agent.plugin_keys or {}).items():
-        ep = _effective_ep(db, key)
-        if ep in EP_STAGE:
-            plugins.append({"stage": EP_STAGE[ep], "key": key, "ep": ep, "slot": slot})
-        # ChunkingStrategy 不影响本轮运行（供 RAG 入库使用），跳过
-
-    # 有显式 workflow：只保留其中声明的阶段（仍按扩展点取插件，不按字符串 key 猜）
-    declared = None
-    if isinstance(agent.workflow, dict):
-        declared = agent.workflow.get("steps") or None
-
-    plan = []
-    for stage in AUTO_STAGES:
-        if stage in ("rag", "llm"):
-            if declared is None or stage in declared:
-                plan.append({"stage": stage, "key": None, "ep": stage})
-            continue
-        if declared is not None and stage not in declared:
-            continue
-        for p in plugins:
-            if p["stage"] == stage:
-                plan.append(p)
-    return plan
+def _format_legacy_pre_traces(pre_traces: list[dict]) -> list[dict]:
+    out = []
+    for t in pre_traces:
+        st = t.get("stage", "")
+        if st == "rag":
+            r = t.get("result") or {}
+            out.append({"step": "rag", **({"skipped": True, "reason": r.get("reason", "")} if r.get("skipped") else r)})
+        else:
+            out.append({"step": st, "plugin": t.get("plugin", ""), "slot": t.get("slot", ""),
+                        "result": t.get("result") or t.get("error"), "ms": 0})
+    return out
 
 
 def run_agent(
@@ -334,63 +475,27 @@ def run_agent(
         if wf_errors:
             raise ValueError("; ".join(wf_errors))
 
-        plan = build_execution_plan(db, agent)
-        for item in plan:
-            stage, key = item["stage"], item.get("key")
-            t0 = time.perf_counter()
+        pre_traces = run_pre_llm_pipeline(db, agent, ctx, use_rag=use_rag, force_rag=False)
+        steps_trace.extend(_format_legacy_pre_traces(pre_traces))
 
-            if stage == "intent" and key:
-                result, builtin = _apply_plugin(db, key, ctx, agent=agent)
-                steps_trace.append({"step": "intent", "plugin": key, "builtin": builtin,
-                                    "result": result, "ms": _ms(t0)})
-
-            elif stage == "rag":
-                if getattr(ctx, "skip_rag", False):
-                    steps_trace.append({"step": "rag", "skipped": True,
-                                        "reason": f"intent={ctx.intent.get('intent', '')}", "ms": _ms(t0)})
-                elif use_rag or ctx.intent.get("intent") in ("search_knowledge",):
-                    try:
-                        search_kw = {"query": input_text}
-                        if getattr(ctx, "rag_top_k", None):
-                            search_kw["top_k"] = ctx.rag_top_k
-                        result = rag_service.search(**search_kw)
-                        ctx.retrieved_chunks = result["hits"]
-                        steps_trace.append({
-                            "step": "rag", "hits": len(result["hits"]), "reranked": result["reranked"],
-                            "titles": [h["title"] for h in result["hits"]][:4], "ms": _ms(t0),
-                        })
-                    except Exception as exc:
-                        steps_trace.append({"step": "rag", "error": str(exc), "ms": _ms(t0)})
-
-            elif stage == "compress" and key:
-                result, builtin = _apply_plugin(db, key, ctx, agent=agent)
-                steps_trace.append({"step": "compress", "plugin": key, "builtin": builtin,
-                                    "result": result, "ms": _ms(t0)})
-
-            elif stage == "memory" and key:
-                result, builtin = _apply_plugin(db, key, ctx, agent=agent)
-                steps_trace.append({"step": "memory", "plugin": key, "builtin": builtin,
-                                    "result": result, "ms": _ms(t0)})
-
-            elif stage == "workflow_node" and key:
-                result, builtin = _apply_plugin(db, key, ctx, agent=agent)
-                steps_trace.append({"step": "plugin", "plugin": key, "slot": item.get("slot", ""),
-                                    "builtin": builtin, "result": result, "ms": _ms(t0)})
-
-            elif stage == "llm":
-                system = _build_system(db, agent, ctx)
-                gw = ModelGateway(db)
-                reply, usage, used = gw.complete(
-                    system, [{"role": "user", "content": input_text}],
-                    model=(model or agent.model), budget_tokens=agent.plugin_config.get("_budget_tokens"),
-                )
-                usage_total["input_tokens"] += usage.get("input_tokens", 0)
-                usage_total["output_tokens"] += usage.get("output_tokens", 0)
-                steps_trace.append({"step": "llm", "model": used, "ms": _ms(t0)})
-                run.output_text = reply
-                for ah in run_after_hooks(db, agent, ctx, reply):
-                    steps_trace.append({"step": ah["stage"], "plugin": ah["plugin"],
-                                        "result": ah.get("result") or ah.get("error"), "ms": 0})
+        t0 = time.perf_counter()
+        if getattr(ctx, "_blocked", False):
+            run.output_text = getattr(ctx, "_block_message", "请求已被安全插件拦截")
+        else:
+            system = _build_system(db, agent, ctx)
+            gw = ModelGateway(db)
+            reply, usage, used = gw.complete(
+                system, [{"role": "user", "content": input_text}],
+                model=(model or agent.model), budget_tokens=agent.plugin_config.get("_budget_tokens"),
+            )
+            usage_total["input_tokens"] += usage.get("input_tokens", 0)
+            usage_total["output_tokens"] += usage.get("output_tokens", 0)
+            steps_trace.append({"step": "llm", "model": used, "ms": _ms(t0)})
+            al_state, al_traces = run_lifecycle_hook(db, agent, ctx, "after_llm", {"answer": reply})
+            run.output_text = str(al_state.get("block_message") or "回答触发合规策略，已拦截") if al_state.get("block") else str(al_state.get("answer") or reply)
+            for ah in al_traces:
+                steps_trace.append({"step": ah["stage"], "plugin": ah["plugin"],
+                                    "result": ah.get("result") or ah.get("error"), "ms": 0})
 
         run.status = "succeeded"
     except Exception as exc:

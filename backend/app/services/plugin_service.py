@@ -24,23 +24,23 @@ BUILTIN_DESCRIPTIONS = {
     "pii_guard": "合规审核与隐私脱敏插件：在四阶段钩子中自动对手机号、身份证号等敏感信息脱敏，并支持配置敏感词与危险工具拦截。",
 }
 
-# 运行机制：插件如何介入 Runtime、如何影响 LLM 的系统指令与生成
+# 运行机制：插件通过 Cordis 钩子与扩展能力接入 Runtime
 BUILTIN_MECHANISMS = {
     "memory_simple": (
-        "双阶段生效：对话前（before_llm）从 memory/<agent>.json 按查询词相关度与时间新鲜度召回 Top-K 历史记忆注入系统提示词；"
-        "对话后（after_llm）自动提取用户偏好/事实声明及本轮摘要持久化落盘，真正实现跨轮与跨重启记忆。"
+        "自动注册 Cordis 钩子 agent/pre-step（对话前从 ctx.storage 按相关度+新鲜度召回 Top-K 记忆注入系统提示词）、"
+        "agent/after-llm（对话后提炼用户偏好与摘要持久化落盘）与 systemPrompt.section，实现跨轮与跨重启记忆。"
     ),
     "intent_keyword": (
-        "在 Runtime 的 intent 阶段执行：支持默认与自定义 rules，识别出 chitchat（短句闲聊）时自动设置 skip_rag 跳过冗余检索提速；"
-        "识别出 search_knowledge 时自动扩大 RAG top_k 并向系统提示词注入对应回答策略指引。"
+        "自动注册 Cordis 钩子 rag/before（并在 DSH 桌面端兼容回退至 agent/pre-step）："
+        "识别闲聊（chitchat）时自动跳过冗余 RAG，识别知识检索（search_knowledge）时扩容召回条数并注入策略指引。"
     ),
     "compress_truncate": (
-        "在 RAG 检索之后的 compress 阶段执行：先对命中片段去重，再按用户提问词项对每个句子相关性打分，"
-        "在 max_chars 与 max_total_chars 总预算内按句末边界保留最核心信息，显著降低输入 token 消耗。"
+        "自动注册 Cordis 钩子 rag/after（并在 DSH 桌面端兼容回退至 agent/pre-step）："
+        "对 RAG 命中片段去重，按提问关键词做句级相关性打分并在总字符预算内精准裁剪，大幅降低上下文 token 消耗。"
     ),
     "pii_guard": (
-        "贯穿 before_llm / before_tool / after_tool / after_llm 四个生命周期钩子：自动按正则对工具结果与最终回答中的手机号、身份证号脱敏；"
-        "可在插件配置或单 Agent 覆盖参数中配置 block_keywords（敏感词拦截）与 block_tools（禁止调用的工具名）。"
+        "自动注册 tools/guard、agent/pre-step、tools/post-execute 与 agent/after-llm 全链路钩子："
+        "自动按正则对工具输出与最终回答脱敏，并支持配置 block_keywords（敏感词拦截）与 block_tools（禁止调用的工具名）。"
     ),
 }
 
@@ -48,13 +48,13 @@ BUILTIN_MECHANISMS = {
 def behavior_guide() -> dict:
     """配置驱动插件的 behavior 说明（用户设计插件时的参考）。"""
     return {
-        "http_webhook": "HTTP POST 调用外部微服务（配置 url / hooks / headers / timeout / fail_open），支持在 before_llm / before_tool / after_tool / after_llm 四个钩子阶段改写上下文、改写参数/结果或直接拦截。",
-        "content_filter": "配置型合规审核与脱敏（配置 hooks / block_keywords / block_tools / redact_patterns / block_message），支持全 4 个生命周期钩子。",
-        "intent_keywords": "扫描用户输入的关键词，输出 intent/confidence；命中 search_knowledge 时触发 RAG 检索。",
-        "memory_echo": "把本轮用户输入整理为记忆条目，注入系统指令的「会话记忆」段落。",
-        "compress_truncate": "按 max_chars 截断 RAG 检索片段，减少进入系统指令的 token 量。",
-        "inject_system": "把 config.prompt 作为附加段落注入系统指令，直接改变 LLM 的角色/风格/约束。",
-        "passthrough": "仅记录执行轨迹，不改变上下文（默认安全行为）。",
+        "http_webhook": "HTTP POST 调用外部微服务（配置 url / hooks 支持 before_rag/after_rag/before_llm/before_tool/after_tool/after_llm），在指定阶段改写上下文、参数/结果或拦截。",
+        "content_filter": "配置型合规审核与脱敏（配置 hooks / block_keywords / block_tools / redact_patterns / block_message），支持全阶段生命周期钩子。",
+        "intent_keywords": "注册 rag/before 钩子扫描用户输入关键词，命中闲聊跳过 RAG、命中检索扩大召回。",
+        "memory_echo": "注册 agent/pre-step 与 agent/after-llm，把记忆召回注入系统指令并在回答后写入记忆。",
+        "compress_truncate": "注册 rag/after 钩子按 max_chars 与相关性截断 RAG 检索片段，减少 token 消耗。",
+        "inject_system": "调用 ctx.systemPrompt.section 把 config.prompt 注入系统指令，直接改变 LLM 角色/风格/约束。",
+        "passthrough": "仅注册基础元数据，不改变运行时上下文（默认空行为）。",
     }
 
 
@@ -135,15 +135,20 @@ def rebuild_index_from_disk(db: Session) -> int:
 
 
 def ensure_descriptions(db: Session) -> None:
-    """为存量内置插件回填简介（幂等）。"""
+    """为存量内置插件回填简介与机制描述（幂等）。"""
     changed = False
     for p in db.query(Plugin).all():
         if p.builtin and not p.description:
             p.description = BUILTIN_DESCRIPTIONS.get(p.key, f"平台内置插件：{p.key}")
             p.source = p.source or "builtin"
             changed = True
-        if p.builtin and not p.mechanism:
-            p.mechanism = BUILTIN_MECHANISMS.get(p.key, "平台内置插件，按 Runtime 标准步骤执行。")
+        if p.builtin and p.key in BUILTIN_MECHANISMS and (
+            not p.mechanism or "Runtime 的 intent 阶段" in p.mechanism or "RAG 检索之后的 compress 阶段" in p.mechanism
+        ):
+            p.mechanism = BUILTIN_MECHANISMS[p.key]
+            changed = True
+        elif p.builtin and not p.mechanism:
+            p.mechanism = f"平台内置插件 {p.key}，按 DSH Cordis 生命周期钩子执行。"
             changed = True
         if p.config is None:
             p.config = {}
@@ -187,7 +192,7 @@ def _sync_custom_aws_bundle_meta(p: Plugin) -> None:
 
 
 def _probe_and_apply_runtime_caps(key: str, cfg: dict, current_ep: str) -> tuple[list[str], str, dict]:
-    """在 plugin-runtime 中校验并探测自定义 Cordis 插件暴露的工具与合法性。"""
+    """在 plugin-runtime 中校验并探测 Cordis 插件暴露的工具、注册的钩子与提示词段落。"""
     from . import plugin_runtime_client
 
     next_cfg = dict(cfg or {})
@@ -195,7 +200,7 @@ def _probe_and_apply_runtime_caps(key: str, cfg: dict, current_ep: str) -> tuple
     plugin_runtime_client.reload()
     try:
         caps = plugin_runtime_client.resolve_agent(
-            probe_scope, [{"key": key, "slot": f"host:{key}", "config": next_cfg}]
+            probe_scope, [{"key": key, "slot": key, "config": next_cfg}]
         )
     except Exception as exc:
         raise ValueError(f"插件代码运行时校验失败: {exc}") from exc
@@ -211,8 +216,12 @@ def _probe_and_apply_runtime_caps(key: str, cfg: dict, current_ep: str) -> tuple
         raise ValueError(f"插件 JS 代码加载失败: {err_msg}")
 
     tool_names = [t["name"] for t in (caps.get("tools") or []) if t.get("name")]
+    hook_names = [str(h) for h in (caps.get("hooks") or []) if h]
+    section_names = [str(s) for s in (caps.get("sections") or []) if s]
     next_cfg["_dsh_kind"] = next_cfg.get("_dsh_kind") or "host"
     next_cfg["_dsh_tools"] = tool_names
+    next_cfg["_dsh_hooks"] = hook_names
+    next_cfg["_dsh_sections"] = section_names
 
     ep = current_ep or "HostPlugin"
     if tool_names and ep in ("WorkflowNode", "HostPlugin", ""):
@@ -220,8 +229,38 @@ def _probe_and_apply_runtime_caps(key: str, cfg: dict, current_ep: str) -> tuple
     return tool_names, ep, next_cfg
 
 
+def refresh_all_runtime_metadata(db: Session) -> None:
+    """启动时探测所有已落盘 Host 插件的实际钩子与工具能力，同步至元数据。"""
+    from .artifact_store import plugin_dir
+
+    changed = False
+    for p in db.query(Plugin).all():
+        cfg = dict(p.config or {})
+        if cfg.get("_dsh_kind") in ("ui-only", "mcp-bundle") or p.extension_point == "ClientUI":
+            continue
+        d = plugin_dir(p.key)
+        if not ((d / "index.js").is_file() or (d / "lib" / "index.js").is_file()):
+            continue
+        try:
+            _tools, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(p.key, cfg, p.extension_point)
+            if (
+                next_cfg.get("_dsh_hooks") != cfg.get("_dsh_hooks")
+                or next_cfg.get("_dsh_tools") != cfg.get("_dsh_tools")
+                or next_cfg.get("_dsh_sections") != cfg.get("_dsh_sections")
+            ):
+                p.config = next_cfg
+                if resolved_ep and not p.builtin:
+                    p.extension_point = resolved_ep
+                sync_plugin_to_disk(db, p)
+                changed = True
+        except Exception:
+            continue
+    if changed:
+        db.commit()
+
+
 def install_plugin(db: Session, *, key: str, name: str, description: str,
-                   extension_point: str, slot_semantics: str = "single",
+                   extension_point: str = "HostPlugin", slot_semantics: str = "pipeline",
                    source: str = "market", source_url: str = "",
                    mechanism: str = "",
                    config: dict | None = None, config_schema: dict | None = None,
@@ -236,11 +275,8 @@ def install_plugin(db: Session, *, key: str, name: str, description: str,
     if db.query(Plugin).filter(Plugin.key == key).first():
         raise ValueError(f"插件 '{key}' 已安装，请先卸载")
 
-    ep = extension_point or "WorkflowNode"
-    if ep in ("ToolProvider", "HostPlugin", "ClientUI"):
-        slot_sem = "pipeline"
-    else:
-        slot_sem = slot_semantics or "single"
+    ep = extension_point or "HostPlugin"
+    slot_sem = "pipeline" if ep in ("ToolProvider", "HostPlugin", "ClientUI", "WorkflowNode", "ContextCompressor") else (slot_semantics or "pipeline")
 
     p = Plugin(
         id=new_id("plugin"), key=key, name=name or key, description=description or "",
@@ -270,13 +306,23 @@ def install_plugin(db: Session, *, key: str, name: str, description: str,
             p.slot_semantics = "pipeline"
         p.config = next_cfg
         if not p.mechanism:
+            hooks = next_cfg.get("_dsh_hooks") or []
             p.mechanism = (
                 f"自定义 DSH Cordis Host 插件：暴露工具 {', '.join(tool_names)}。"
                 if tool_names
-                else "自定义 DSH Cordis Host 插件（通过 Node Cordis 运行时执行 apply(ctx, config)）。"
+                else f"自定义 DSH Cordis Host 插件（注册钩子 {', '.join(hooks) or 'apply(ctx, config)'}）。"
             )
         sync_plugin_to_disk(db, p)
         _sync_custom_aws_bundle_meta(p)
+    else:
+        try:
+            _tools, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
+            p.config = next_cfg
+            if _tools:
+                p.extension_point = resolved_ep
+            sync_plugin_to_disk(db, p)
+        except Exception:
+            pass
 
     audit(db, "plugin.install", target=f"plugin:{key}",
           detail={"source": source, "source_url": source_url, "extension_point": p.extension_point,
@@ -369,11 +415,15 @@ def register_installed_bundle(
     else:
         probe_scope = f"_probe_{key}"
         tool_names: list[str] = []
+        hook_names: list[str] = []
+        section_names: list[str] = []
         try:
             caps = plugin_runtime_client.resolve_agent(
-                probe_scope, [{"key": key, "slot": f"host:{key}", "config": cfg}]
+                probe_scope, [{"key": key, "slot": key, "config": cfg}]
             )
             tool_names = [t["name"] for t in (caps.get("tools") or []) if t.get("name")]
+            hook_names = [str(h) for h in (caps.get("hooks") or []) if h]
+            section_names = [str(s) for s in (caps.get("sections") or []) if s]
         except Exception:
             pass
         finally:
@@ -382,14 +432,17 @@ def register_installed_bundle(
             except Exception:
                 pass
         extra_info["dsh_tools"] = tool_names
+        extra_info["dsh_hooks"] = hook_names
         ep = "ToolProvider" if tool_names else (desc.get("extension_point") or "HostPlugin")
         slot_sem = "pipeline"
         cfg["_dsh_kind"] = "host"
         cfg["_dsh_tools"] = tool_names
+        cfg["_dsh_hooks"] = hook_names
+        cfg["_dsh_sections"] = section_names
         default_mech = (
             f"DSH Host 插件（Node Cordis 运行时）：暴露工具 {', '.join(tool_names)}。"
             if tool_names
-            else "DSH Host 插件（通过 Node Cordis 运行时注入提示词/生命周期钩子）。"
+            else f"DSH Host 插件（自动注册 Cordis 钩子：{', '.join(hook_names) or 'systemPrompt / 生命周期事件'}）。"
         )
 
     p = existing or Plugin(id=new_id("plugin"), key=key)
@@ -503,7 +556,7 @@ def update_plugin(db: Session, key: str, *, name: str = "", description: str = "
         p.mechanism = mechanism
     if config is not None:
         merged_cfg = dict(config)
-        for internal_k in ("_dsh_kind", "_dsh_tools", "_mcp_servers"):
+        for internal_k in ("_dsh_kind", "_dsh_tools", "_dsh_hooks", "_dsh_sections", "_mcp_servers"):
             if internal_k not in merged_cfg and isinstance(p.config, dict) and internal_k in p.config:
                 merged_cfg[internal_k] = p.config[internal_k]
         p.config = merged_cfg
@@ -553,6 +606,7 @@ def update_plugin(db: Session, key: str, *, name: str = "", description: str = "
         "extension_point": p.extension_point,
         "config": p.config,
         "dsh_tools": (p.config or {}).get("_dsh_tools", []),
+        "dsh_hooks": (p.config or {}).get("_dsh_hooks", []),
     }
 
 
@@ -592,6 +646,8 @@ def to_dict(p: Plugin) -> dict:
         "user_editable": bool(p.user_editable), "install_path": p.install_path,
         "dsh_kind": cfg.get("_dsh_kind", "ui-only" if p.extension_point == "ClientUI" else "host"),
         "dsh_tools": cfg.get("_dsh_tools", []),
+        "dsh_hooks": cfg.get("_dsh_hooks", []),
+        "dsh_sections": cfg.get("_dsh_sections", []),
         "mcp_servers": cfg.get("_mcp_servers", []),
         "has_icon": has_icon,
         "has_detail": has_detail,

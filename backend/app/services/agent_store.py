@@ -46,11 +46,14 @@ def agent_dir(name: str) -> Path:
 
 
 def manifest_of(a: Agent) -> dict:
+    pk = a.plugin_keys or {}
+    plugins = list(dict.fromkeys(str(v) for v in (pk if isinstance(pk, list) else pk.values()) if v))
     return {
         "id": a.id, "name": a.name, "version": a.version,
         "description": a.description, "system_prompt": a.system_prompt,
         "model": a.model, "skill_keys": a.skill_keys or [],
-        "plugin_keys": a.plugin_keys or {}, "plugin_config": a.plugin_config or {},
+        "plugins": plugins,
+        "plugin_keys": pk, "plugin_config": a.plugin_config or {},
         "workflow": a.workflow or {}, "eval_set": a.eval_set or [],
         "forked_from": a.forked_from or "", "is_orchestrator": bool(a.is_orchestrator),
         "sub_agents": a.sub_agents or [],
