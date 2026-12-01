@@ -44,10 +44,52 @@ def register_tool(name: str, description: str, parameters: dict,
                    "parameters": parameters, "handler": handler, "source": source}
 
 
+def _global_dsh_tools() -> list[dict]:
+    """收集全局活跃 DSH 插件暴露的能力工具（如 ctx.web.registerSearchProvider 与全局 ctx.tools）。"""
+    out: list[dict] = []
+    try:
+        from . import plugin_runtime_client
+
+        caps = plugin_runtime_client.get_global_capabilities()
+        search_provs = caps.get("web_search_providers") or []
+        if any(s.get("available") for s in search_provs) or search_provs:
+            out.append({
+                "name": "web_search",
+                "description": "通过 DSH 联网搜索插件（ctx.web）搜索最新互联网信息并获取引用来源",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "搜索关键词或问题"},
+                        "max_results": {"type": "integer", "description": "最多返回结果条数（默认 8）"},
+                    },
+                    "required": ["query"],
+                },
+                "source": "dsh-web",
+            })
+        for gt in caps.get("global_tools") or []:
+            if not gt.get("name"):
+                continue
+            out.append({
+                "name": gt["name"],
+                "description": gt.get("description") or "",
+                "parameters": gt.get("parameters") or {"type": "object", "properties": {}},
+                "source": f"plugin:{gt.get('plugin_key', 'global')}",
+            })
+    except Exception:
+        pass
+    return out
+
+
 def list_tools() -> list[dict]:
-    return [{"name": t["name"], "description": t["description"],
+    base = [{"name": t["name"], "description": t["description"],
              "parameters": t["parameters"], "source": t["source"]}
             for t in TOOLS.values()]
+    seen = {t["name"] for t in base}
+    for gt in _global_dsh_tools():
+        if gt["name"] not in seen:
+            seen.add(gt["name"])
+            base.append(gt)
+    return base
 
 
 def resolve_agent_plugin_capabilities(db: Session | None, agent) -> dict:
@@ -130,8 +172,36 @@ def invoke(db: Session, agent, name: str, args: dict) -> str:
             except Exception as exc:
                 return f"插件工具 {name} 执行失败: {type(exc).__name__}: {exc}"
 
+    if name == "web_search" and name not in TOOLS:
+        try:
+            from . import plugin_runtime_client
+
+            r = plugin_runtime_client.web_search(
+                query=str((args or {}).get("query") or ""),
+                max_results=int((args or {}).get("max_results") or 8),
+            )
+            lines = []
+            if r.get("content"):
+                lines.append(str(r["content"]))
+            for idx, src in enumerate(r.get("sources") or [], 1):
+                lines.append(f"[{idx}] {src.get('title', '')} ({src.get('url', '')})\n{src.get('snippet', '')}")
+            return "\n\n".join(lines) if lines else "未搜索到相关内容。"
+        except Exception as exc:
+            return f"web_search 执行失败: {type(exc).__name__}: {exc}"
+
     t = TOOLS.get(name)
     if not t:
+        # 兜底尝试全局 DSH 插件注册的工具（ctx.tools.register）
+        try:
+            from . import plugin_runtime_client
+
+            res = plugin_runtime_client.execute_tool(
+                "__global__", [], name, args=args or {}, context={}
+            )
+            if res.get("ok"):
+                return str(res.get("result", ""))
+        except Exception:
+            pass
         return f"工具不存在: {name}。可用工具: {list(TOOLS)}"
     try:
         return t["handler"](db, agent, **(args or {}))

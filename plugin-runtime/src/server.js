@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import { register as registerModuleHook } from 'node:module';
 import path from 'node:path';
 import { runWaterfall } from './cordis_kernel.js';
 import { clearMountCache, inspectBundleDir, mountAgentPlugins } from './bundle_loader.js';
+import { GlobalDshHost } from './global_host.js';
 import { installBundle, scanDshHome } from './installer.js';
+
+// Intercept DSH host peer specifiers (@deepseek-ai/*, @earendil-works/pi-ai) before loading plugins
+registerModuleHook('./dsh_module_hooks.js', import.meta.url);
 
 const PORT = Number(process.env.PORT || 8095);
 const PLUGINS_DIR = path.resolve(process.env.PLUGINS_DIR || '/srv/data/artifacts/plugins');
@@ -12,6 +17,8 @@ const DSH_HOME = path.resolve(process.env.DSH_HOME || '/dsh-home');
 
 fs.mkdirSync(PLUGINS_DIR, { recursive: true });
 fs.mkdirSync(STORAGE_DIR, { recursive: true });
+
+const globalHost = new GlobalDshHost({ pluginsDir: PLUGINS_DIR, storageDir: STORAGE_DIR });
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -340,17 +347,90 @@ async function handleHook({ agent_scope = 'default', plugins = [], hook = 'befor
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
   try {
+    if (url.pathname === '/webserver' || url.pathname.startsWith('/webserver/')) {
+      const stripped = url.pathname.slice('/webserver'.length) || '/';
+      const targetUrlPath = `${stripped.startsWith('/') ? stripped : `/${stripped}`}${url.search}`;
+      await globalHost.dispatchWebRequest(req, res, targetUrlPath);
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/health') {
       return sendJson(res, 200, {
         status: 'ok',
         runtime: 'dsh-cordis-node',
         node: process.version,
         plugins_dir: PLUGINS_DIR,
+        global_reconciled: globalHost.reconciledOnce,
       });
     }
 
     if (req.method === 'GET' && url.pathname === '/bundles') {
-      return sendJson(res, 200, { bundles: listAllBundles() });
+      await globalHost.ensureReconciled();
+      const caps = await globalHost.getCapabilitiesSummary();
+      const bundles = listAllBundles().map((b) => ({
+        ...b,
+        ...(caps.plugin_states?.[b.key] || {}),
+      }));
+      return sendJson(res, 200, { bundles });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/global/capabilities') {
+      return sendJson(res, 200, await globalHost.getCapabilitiesSummary());
+    }
+
+    if (req.method === 'POST' && url.pathname === '/global/reconcile') {
+      const body = await readJsonBody(req);
+      await globalHost.reconcile({
+        force: Boolean(body.force),
+        targetKey: String(body.target_key || ''),
+      });
+      return sendJson(res, 200, await globalHost.getCapabilitiesSummary());
+    }
+
+    if (req.method === 'GET' && url.pathname === '/llm/models') {
+      return sendJson(res, 200, { models: await globalHost.listAllModels() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/llm/v1/chat/completions') {
+      const body = await readJsonBody(req);
+      await globalHost.handleLlmChatCompletion(body, res, req);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/commands') {
+      return sendJson(res, 200, { commands: await globalHost.listCommands() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/commands/execute') {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, await globalHost.executeCommand(body.name, body.raw_input || '', body));
+    }
+
+    if (req.method === 'POST' && url.pathname === '/web/search') {
+      await globalHost.ensureReconciled();
+      const body = await readJsonBody(req);
+      const result = await globalHost.sharedServices.web.search({
+        query: String(body.query || ''),
+        maxResults: Number(body.max_results || body.maxResults || 8),
+        ...(body.llm_provider ? { llmProvider: String(body.llm_provider) } : {}),
+      });
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/settings') {
+      await globalHost.ensureReconciled();
+      return sendJson(res, 200, { namespaces: globalHost.sharedServices.settings.describe() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/settings/mutate') {
+      await globalHost.ensureReconciled();
+      const body = await readJsonBody(req);
+      const result = await globalHost.sharedServices.settings.mutate(
+        body.ns,
+        body.ops || [],
+        body.expected_revision,
+      );
+      return sendJson(res, 200, result);
     }
 
     if (req.method === 'GET' && url.pathname === '/dsh/installed') {
@@ -372,6 +452,10 @@ const server = http.createServer(async (req, res) => {
         key_override: body.key_override || '',
         overwrite: Boolean(body.overwrite),
       });
+      await globalHost.reconcile({
+        force: true,
+        targetKey: String(resDesc?.key || ''),
+      });
       return sendJson(res, 200, resDesc);
     }
 
@@ -389,7 +473,28 @@ const server = http.createServer(async (req, res) => {
         agentScope: String(body.agent_scope || 'default'),
         plugins: Array.isArray(body.plugins) ? body.plugins : [],
       });
-      return sendJson(res, 200, collectMountedCapabilities(mounts));
+      const baseCaps = collectMountedCapabilities(mounts);
+      await globalHost.ensureReconciled();
+      const globalCaps = await globalHost.getCapabilitiesSummary();
+      for (const m of mounts) {
+        if (m.delegatedToGlobal) {
+          const st = globalCaps.plugin_states?.[m.key];
+          if (st) {
+            for (const tName of st.dsh_tools || []) {
+              const gt = globalHost.globalTools.get(tName);
+              if (gt && !baseCaps.tools.some((x) => x.name === gt.name)) {
+                baseCaps.tools.push({
+                  name: gt.name,
+                  description: gt.description,
+                  parameters: gt.parameters,
+                  plugin_key: m.key,
+                });
+              }
+            }
+          }
+        }
+      }
+      return sendJson(res, 200, baseCaps);
     }
 
     if (req.method === 'POST' && url.pathname === '/runtime/hook') {
@@ -423,12 +528,29 @@ const server = http.createServer(async (req, res) => {
           });
         }
       }
+      await globalHost.ensureReconciled();
+      const gt = globalHost.globalTools.get(toolName);
+      if (gt && typeof gt.execute === 'function') {
+        const result = await gt.execute(body.args || {}, {
+          agentScope: String(body.agent_scope || 'default'),
+          context: body.context || {},
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          plugin_key: gt.pluginKey || 'global',
+          result: typeof result === 'string' ? result : JSON.stringify(result),
+        });
+      }
       return sendJson(res, 404, { ok: false, error: `Plugin tool not found: ${toolName}` });
     }
 
     if (req.method === 'POST' && url.pathname === '/runtime/reload') {
       const body = await readJsonBody(req);
       clearMountCache(body.agent_scope ? String(body.agent_scope) : '');
+      await globalHost.reconcile({
+        force: Boolean(body.force),
+        targetKey: String(body.target_key || ''),
+      });
       return sendJson(res, 200, { ok: true });
     }
 
@@ -442,4 +564,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[plugin-runtime] DSH Cordis Node runtime listening on :${PORT}, plugins=${PLUGINS_DIR}`);
+  globalHost.reconcile().catch((err) => {
+    console.error('[plugin-runtime] initial global reconcile failed:', err);
+  });
 });

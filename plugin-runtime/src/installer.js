@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import esbuild from 'esbuild';
 import { clearMountCache, inspectBundleDir } from './bundle_loader.js';
 
 const SKIP_COPY_NAMES = new Set(['node_modules', '.git', '.DS_Store', '__pycache__']);
@@ -147,6 +148,115 @@ function extractTarballToDir(tgzPath, outDir) {
   return findBundleRoot(outDir);
 }
 
+function isHostSuppliedDep(depName) {
+  const n = String(depName || '');
+  return (
+    n.startsWith('@deepseek-ai/')
+    || n === '@earendil-works/pi-ai'
+    || n === 'schemastery'
+  );
+}
+
+function hasBuiltJsEntry(dirPath) {
+  try {
+    const desc = inspectBundleDir(dirPath);
+    return Boolean(desc.entry && fs.existsSync(desc.entry));
+  } catch {
+    return false;
+  }
+}
+
+function findTsEntry(dirPath) {
+  for (const rel of ['src/index.ts', 'src/index.mts', 'src/index.tsx', 'index.ts']) {
+    const p = path.join(dirPath, rel);
+    if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+  }
+  return '';
+}
+
+function compileTypeScriptBundleIfNeeded(dirPath) {
+  if (hasBuiltJsEntry(dirPath)) return '';
+  const tsEntry = findTsEntry(dirPath);
+  if (!tsEntry) return '';
+  let pkg = null;
+  try {
+    pkg = JSON.parse(fs.readFileSync(path.join(dirPath, 'package.json'), 'utf-8'));
+  } catch {}
+  let outRel = pkg?.exports?.['.']?.default || (typeof pkg?.exports?.['.'] === 'string' ? pkg.exports['.'] : '') || pkg?.main || './index.js';
+  if (!outRel || outRel.endsWith('.ts')) outRel = './lib/index.js';
+  const outFull = path.resolve(dirPath, outRel);
+  if (!outFull.startsWith(path.resolve(dirPath))) return '';
+  fs.mkdirSync(path.dirname(outFull), { recursive: true });
+  const extDeps = Object.keys(pkg?.dependencies || {});
+  try {
+    esbuild.buildSync({
+      entryPoints: [tsEntry],
+      outfile: outFull,
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node22',
+      sourcemap: false,
+      external: ['@deepseek-ai/*', '@earendil-works/*', 'schemastery', 'node:*', ...extDeps],
+      define: {
+        ...(pkg?.version ? { __DSH_WORKBUDDY_VERSION__: JSON.stringify(String(pkg.version)) } : {}),
+      },
+    });
+    return `已从 TypeScript 源码自动编译入口 ${outRel}`;
+  } catch (err) {
+    return `TS 自动构建失败: ${String(err?.message || err).slice(0, 200)}`;
+  }
+}
+
+async function tryFetchGithubPrebuilt(gh, stagingRoot) {
+  const relDir = path.join(stagingRoot, 'gh-release');
+  fs.mkdirSync(relDir, { recursive: true });
+  try {
+    const apiUrl = `https://api.github.com/repos/${gh.owner}/${gh.repo}/releases/latest`;
+    const metaResp = await fetch(apiUrl, {
+      headers: { accept: 'application/vnd.github+json', 'user-agent': 'agent-wokplat' },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (metaResp.ok) {
+      const release = await metaResp.json();
+      const assets = Array.isArray(release?.assets) ? release.assets : [];
+      const tgzAsset = assets.find((a) => /\.(?:tgz|tar\.gz)$/i.test(String(a?.name || '')) && a?.browser_download_url);
+      if (tgzAsset) {
+        const dl = path.join(relDir, 'release.tgz');
+        const binResp = await fetch(tgzAsset.browser_download_url, { signal: AbortSignal.timeout(30000) });
+        if (binResp.ok) {
+          fs.writeFileSync(dl, Buffer.from(await binResp.arrayBuffer()));
+          const unpacked = extractTarballToDir(dl, path.join(relDir, 'unpack'));
+          if (hasBuiltJsEntry(unpacked)) return unpacked;
+        }
+      }
+    }
+  } catch {}
+  return '';
+}
+
+function tryNpmPackForName(pkgName, stagingRoot) {
+  if (!pkgName || !SAFE_NPM_SPEC_RE.test(pkgName)) return '';
+  try {
+    const packOut = path.join(stagingRoot, 'npmfallback');
+    fs.mkdirSync(packOut, { recursive: true });
+    const packedName = execFileSync('npm', ['pack', pkgName, '--pack-destination', packOut], {
+      timeout: 30000,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+      .trim()
+      .split(/\r?\n/)
+      .pop()
+      ?.trim();
+    if (!packedName) return '';
+    const unpacked = extractTarballToDir(path.join(packOut, packedName), path.join(packOut, 'unpack'));
+    return hasBuiltJsEntry(unpacked) ? unpacked : '';
+  } catch {
+    return '';
+  }
+}
+
 function installNpmDepsIfNeeded(targetDir) {
   const pkgPath = path.join(targetDir, 'package.json');
   if (!fs.existsSync(pkgPath)) return '';
@@ -156,10 +266,13 @@ function installNpmDepsIfNeeded(targetDir) {
   } catch {
     return '';
   }
-  const deps = pkg?.dependencies && typeof pkg.dependencies === 'object' ? Object.keys(pkg.dependencies) : [];
-  if (!deps.length) return '';
+  const deps = pkg?.dependencies && typeof pkg.dependencies === 'object' ? Object.entries(pkg.dependencies) : [];
+  const externalSpecs = deps
+    .filter(([name]) => !isHostSuppliedDep(name))
+    .map(([name, ver]) => `${name}@${ver}`);
+  if (!externalSpecs.length) return '';
   try {
-    execFileSync('npm', ['install', '--omit=dev', '--no-audit', '--no-fund', '--ignore-scripts'], {
+    execFileSync('npm', ['install', '--no-save', '--omit=dev', '--no-audit', '--no-fund', '--ignore-scripts', ...externalSpecs], {
       cwd: targetDir,
       timeout: 60000,
       stdio: 'pipe',
@@ -215,6 +328,7 @@ export async function installBundle({
     const tgt = String(target || '').trim();
     if (!tgt) throw new Error('target 不能为空');
 
+    let buildNote = '';
     if (stype === 'dsh_home') {
       let srcDir = '';
       if (path.isAbsolute(tgt) || tgt.startsWith('./') || tgt.startsWith('../') || /^[A-Za-z]:[\\/]/.test(tgt)) {
@@ -233,12 +347,14 @@ export async function installBundle({
       const copyTarget = path.join(stagingRoot, 'pkg');
       copyDirFiltered(srcDir, copyTarget);
       extractedRoot = findBundleRoot(copyTarget);
+      buildNote = compileTypeScriptBundleIfNeeded(extractedRoot);
     } else if (stype === 'archive') {
       const resolvedTgz = path.resolve(tgt);
       if (!resolvedTgz.startsWith(absPlugins) && !resolvedTgz.startsWith('/tmp')) {
         throw new Error(`非法归档路径: ${tgt}`);
       }
       extractedRoot = extractTarballToDir(resolvedTgz, path.join(stagingRoot, 'unpack'));
+      buildNote = compileTypeScriptBundleIfNeeded(extractedRoot);
     } else if (stype === 'remote') {
       const gh = parseGitHubTarget(tgt);
       const dlTgz = path.join(stagingRoot, 'download.tgz');
@@ -248,11 +364,33 @@ export async function installBundle({
         if (!resp.ok) throw new Error(`下载 GitHub 仓库失败: HTTP ${resp.status} (${url})`);
         fs.writeFileSync(dlTgz, Buffer.from(await resp.arrayBuffer()));
         extractedRoot = extractTarballToDir(dlTgz, path.join(stagingRoot, 'unpack'));
+
+        // 若源码仓库缺少预编译产物（如 lib/index.js），依次尝试 GitHub Release .tgz -> npm 预编译包 -> esbuild TS 构建
+        if (!hasBuiltJsEntry(extractedRoot)) {
+          let pkg = null;
+          try {
+            pkg = JSON.parse(fs.readFileSync(path.join(extractedRoot, 'package.json'), 'utf-8'));
+          } catch {}
+          const ghPrebuilt = await tryFetchGithubPrebuilt(gh, stagingRoot);
+          if (ghPrebuilt) {
+            extractedRoot = ghPrebuilt;
+            buildNote = '已自动匹配 GitHub Release 预编译产物包';
+          } else {
+            const npmPrebuilt = !pkg?.private && pkg?.name ? tryNpmPackForName(pkg.name, stagingRoot) : '';
+            if (npmPrebuilt) {
+              extractedRoot = npmPrebuilt;
+              buildNote = `已自动从 npm 获取 ${pkg.name} 预编译包`;
+            } else {
+              buildNote = compileTypeScriptBundleIfNeeded(extractedRoot);
+            }
+          }
+        }
       } else if (/^https?:\/\/.+\.(?:tgz|tar\.gz)(?:[?#].*)?$/i.test(tgt)) {
         const resp = await fetch(tgt, { signal: AbortSignal.timeout(30000) });
         if (!resp.ok) throw new Error(`下载远程压缩包失败: HTTP ${resp.status}`);
         fs.writeFileSync(dlTgz, Buffer.from(await resp.arrayBuffer()));
         extractedRoot = extractTarballToDir(dlTgz, path.join(stagingRoot, 'unpack'));
+        buildNote = compileTypeScriptBundleIfNeeded(extractedRoot);
       } else {
         if (!SAFE_NPM_SPEC_RE.test(tgt)) {
           throw new Error(`非法的 npm 包名或远程仓库地址: ${tgt}`);
@@ -269,6 +407,7 @@ export async function installBundle({
           ?.trim();
         if (!packedName) throw new Error(`npm pack 未生成文件: ${tgt}`);
         extractedRoot = extractTarballToDir(path.join(packOut, packedName), path.join(stagingRoot, 'unpack'));
+        buildNote = compileTypeScriptBundleIfNeeded(extractedRoot);
       }
     } else {
       throw new Error(`不支持的安装来源类型: ${stype}`);
@@ -292,9 +431,10 @@ export async function installBundle({
 
     copyDirFiltered(extractedRoot, destDir);
     const depWarning = installNpmDepsIfNeeded(destDir);
+    const combinedWarning = [buildNote, depWarning].filter(Boolean).join('；');
     clearMountCache();
     const finalDesc = inspectBundleDir(destDir);
-    return { ...finalDesc, dep_warning: depWarning };
+    return { ...finalDesc, dep_warning: combinedWarning };
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
   }

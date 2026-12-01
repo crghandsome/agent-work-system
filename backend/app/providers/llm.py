@@ -99,9 +99,14 @@ def stream_llm(
     if extra_body:
         payload.update(extra_body)
     state = {"in_think": False, "carry": ""}
-    with httpx.Client(timeout=180) as client:
+    use_proxy = not ("plugin-runtime" in base_url or "127.0.0.1" in base_url or "localhost" in base_url)
+    with httpx.Client(timeout=180, trust_env=use_proxy) as client:
         with client.stream("POST", f"{base_url.rstrip('/')}/chat/completions", headers=headers, json=payload) as resp:
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                err_raw = resp.read().decode("utf-8", errors="replace")[:500]
+                if resp.status_code in (502, 503, 504):
+                    raise GatewayUnavailableError(f"网关不可用 ({resp.status_code}): {err_raw}")
+                raise RuntimeError(f"LLM 请求失败 ({resp.status_code}): {err_raw}")
             usage = {}
             for line in resp.iter_lines():
                 if not line or not line.startswith("data:"):
@@ -113,6 +118,9 @@ def stream_llm(
                     obj = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                if obj.get("error"):
+                    err_msg = obj["error"].get("message") if isinstance(obj["error"], dict) else str(obj["error"])
+                    raise RuntimeError(f"模型插件返回错误: {err_msg}")
                 choice = (obj.get("choices") or [{}])[0]
                 delta = choice.get("delta", {}) or {}
                 rc = delta.get("reasoning_content") or ""
@@ -205,7 +213,8 @@ class OpenAICompatLLM(LLMProvider):
             payload["max_tokens"] = effective_max
         if self.extra_body:
             payload.update(self.extra_body)
-        with httpx.Client(timeout=120) as client:
+        use_proxy = not ("plugin-runtime" in self.base_url or "127.0.0.1" in self.base_url or "localhost" in self.base_url)
+        with httpx.Client(timeout=120, trust_env=use_proxy) as client:
             last_exc: Exception | None = None
             data = None
             for attempt in range(RETRY_TIMES):
@@ -218,7 +227,7 @@ class OpenAICompatLLM(LLMProvider):
                         time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
                         continue
                     if resp.status_code in (502, 503, 504):
-                        raise GatewayUnavailableError(f"网关不可用: HTTP {resp.status_code}")
+                        raise GatewayUnavailableError(f"网关不可用: HTTP {resp.status_code} {resp.text[:300]}")
                     resp.raise_for_status()
                     data = resp.json()
                     break

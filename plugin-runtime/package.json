@@ -6,6 +6,7 @@
   "description": "DSH-compatible Cordis Host plugin runtime sidecar for agent-wokplat",
   "main": "src/server.js",
   "dependencies": {
+    "esbuild": "^0.25.0",
     "js-yaml": "^4.1.0"
   }
 }

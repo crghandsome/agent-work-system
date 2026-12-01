@@ -70,18 +70,51 @@ def manifest_of(p: Plugin) -> dict:
     }
 
 
+def _is_native_third_party_bundle(d) -> bool:
+    pkg_file = d / "package.json"
+    if pkg_file.is_file():
+        try:
+            pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+            pkg_name = str(pkg.get("name") or "")
+            if pkg_name and not pkg_name.startswith("@local/aws-"):
+                return True
+        except Exception:
+            pass
+    return (
+        (d / "lib").is_dir()
+        or (d / "dist").is_dir()
+        or (d / "src").is_dir()
+        or (d / "client.js").is_file()
+    )
+
+
+def _invalidate_runtime_and_models(*, force: bool = False, target_key: str = "") -> None:
+    try:
+        from . import plugin_runtime_client
+
+        plugin_runtime_client.reload(force=force, target_key=target_key)
+    except Exception:
+        pass
+    try:
+        from . import model_gateway
+
+        model_gateway.invalidate_models_cache()
+    except Exception:
+        pass
+
+
 def sync_plugin_to_disk(db: Session, p: Plugin) -> str:
     """把插件写回 plugins/<key>/（同时维护 plugin.json 与标准 DSH Bundle 文件集）。
 
-    非破坏性保护：若目录内已存在非本平台自动生成的 index.js（如从 DSH 导入或用户手写的代码），
-    仅更新 plugin.json 元数据，保留原始 index.js / cordis.patch.yml / package.json 不动。
+    非破坏性保护：若为第三方原生 DSH Bundle（非 @local/aws-* 包、含 lib/dist/src/client.js，
+    或非本平台自动生成的自定义 index.js），仅更新 plugin.json 元数据，保留所有原始源码与配置。
     """
     from .artifact_store import plugin_dir, store_plugin_dir
     from . import dsh_bundle
 
     d = plugin_dir(p.key)
     idx_file = d / "index.js"
-    preserve_custom = (
+    preserve_custom = _is_native_third_party_bundle(d) or (
         idx_file.exists()
         and dsh_bundle.AUTO_GEN_MARKER not in idx_file.read_text(encoding="utf-8", errors="replace")
     )
@@ -218,13 +251,49 @@ def _probe_and_apply_runtime_caps(key: str, cfg: dict, current_ep: str) -> tuple
     tool_names = [t["name"] for t in (caps.get("tools") or []) if t.get("name")]
     hook_names = [str(h) for h in (caps.get("hooks") or []) if h]
     section_names = [str(s) for s in (caps.get("sections") or []) if s]
+
+    # 并合全局 DSH 宿主挂载的能力（Model Provider / WebServer / Search / Commands / Global Tools）
+    g_state: dict = {}
+    try:
+        g_caps = plugin_runtime_client.get_global_capabilities()
+        g_state = (g_caps.get("plugin_states") or {}).get(key) or {}
+    except Exception:
+        g_state = {}
+
+    for tname in g_state.get("dsh_tools") or []:
+        if tname and tname not in tool_names:
+            tool_names.append(tname)
+    for hname in g_state.get("dsh_hooks") or []:
+        if hname and hname not in hook_names:
+            hook_names.append(hname)
+    for sname in g_state.get("dsh_sections") or []:
+        if sname and sname not in section_names:
+            section_names.append(sname)
+
+    dsh_models = [str(m.get("id")) for m in (g_state.get("dsh_models") or []) if m.get("id")]
+    dsh_routes = [str(r.get("path")) for r in (g_state.get("dsh_web_routes") or []) if r.get("path")]
+    dsh_search = [str(s.get("id")) for s in (g_state.get("dsh_search_providers") or []) if s.get("id")]
+    dsh_cmds = [str(c.get("name")) for c in (g_state.get("dsh_commands") or []) if c.get("name")]
+
     next_cfg["_dsh_kind"] = next_cfg.get("_dsh_kind") or "host"
     next_cfg["_dsh_tools"] = tool_names
     next_cfg["_dsh_hooks"] = hook_names
     next_cfg["_dsh_sections"] = section_names
+    if dsh_models:
+        next_cfg["_dsh_models"] = dsh_models
+    if dsh_routes:
+        next_cfg["_dsh_web_routes"] = dsh_routes
+    if dsh_search:
+        next_cfg["_dsh_search_providers"] = dsh_search
+    if dsh_cmds:
+        next_cfg["_dsh_commands"] = dsh_cmds
 
     ep = current_ep or "HostPlugin"
-    if tool_names and ep in ("WorkflowNode", "HostPlugin", ""):
+    if dsh_models:
+        ep = "ModelProvider"
+    elif dsh_search:
+        ep = "WebSearchProvider"
+    elif tool_names and ep in ("WorkflowNode", "HostPlugin", ""):
         ep = "ToolProvider"
     return tool_names, ep, next_cfg
 
@@ -269,65 +338,69 @@ def install_plugin(db: Session, *, key: str, name: str, description: str,
                    user_editable: bool = True, install_path: str = "") -> Plugin:
     """安装插件（市场/GitHub/本地/自定义 Cordis 代码）：已存在则拒绝，提示先卸载。"""
     from .artifact_store import delete_plugin_dir, plugin_dir
-    from . import dsh_bundle
+    from . import asset_sync, dsh_bundle
 
     key = _safe_key(key)
-    if db.query(Plugin).filter(Plugin.key == key).first():
-        raise ValueError(f"插件 '{key}' 已安装，请先卸载")
-
-    ep = extension_point or "HostPlugin"
-    slot_sem = "pipeline" if ep in ("ToolProvider", "HostPlugin", "ClientUI", "WorkflowNode", "ContextCompressor") else (slot_semantics or "pipeline")
-
-    p = Plugin(
-        id=new_id("plugin"), key=key, name=name or key, description=description or "",
-        mechanism=mechanism or "",
-        extension_point=ep, slot_semantics=slot_sem,
-        config_schema=config_schema or {}, config=dict(config or {}), builtin=False, enabled=True,
-        source=source, source_url=source_url, version_str=version_str, author=author,
-        user_editable=user_editable, install_path=install_path,
-    )
-    db.add(p)
-    db.flush()
-    sync_plugin_to_disk(db, p)  # 目录是真相源
-
     custom_js = (index_js or "").strip()
-    if custom_js:
-        clean_js = index_js.replace(dsh_bundle.AUTO_GEN_MARKER, "// @aws-custom-dsh-bundle")
-        idx_file = plugin_dir(key) / "index.js"
-        idx_file.write_text(clean_js, encoding="utf-8")
-        try:
-            tool_names, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
-        except Exception:
-            delete_plugin_dir(key)
-            db.rollback()
-            raise
-        p.extension_point = resolved_ep
-        if resolved_ep in ("ToolProvider", "HostPlugin", "ClientUI"):
-            p.slot_semantics = "pipeline"
-        p.config = next_cfg
-        if not p.mechanism:
-            hooks = next_cfg.get("_dsh_hooks") or []
-            p.mechanism = (
-                f"自定义 DSH Cordis Host 插件：暴露工具 {', '.join(tool_names)}。"
-                if tool_names
-                else f"自定义 DSH Cordis Host 插件（注册钩子 {', '.join(hooks) or 'apply(ctx, config)'}）。"
-            )
-        sync_plugin_to_disk(db, p)
-        _sync_custom_aws_bundle_meta(p)
-    else:
-        try:
-            _tools, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
-            p.config = next_cfg
-            if _tools:
-                p.extension_point = resolved_ep
-            sync_plugin_to_disk(db, p)
-        except Exception:
-            pass
+    with asset_sync._LOCK:
+        if db.query(Plugin).filter(Plugin.key == key).first():
+            raise ValueError(f"插件 '{key}' 已安装，请先卸载")
 
-    audit(db, "plugin.install", target=f"plugin:{key}",
-          detail={"source": source, "source_url": source_url, "extension_point": p.extension_point,
-                  "custom_js": bool(custom_js)})
-    db.commit()
+        ep = extension_point or "HostPlugin"
+        slot_sem = "pipeline" if ep in ("ToolProvider", "HostPlugin", "ClientUI", "WorkflowNode", "ContextCompressor") else (slot_semantics or "pipeline")
+
+        p = Plugin(
+            id=new_id("plugin"), key=key, name=name or key, description=description or "",
+            mechanism=mechanism or "",
+            extension_point=ep, slot_semantics=slot_sem,
+            config_schema=config_schema or {}, config=dict(config or {}), builtin=False, enabled=True,
+            source=source, source_url=source_url, version_str=version_str, author=author,
+            user_editable=user_editable, install_path=install_path,
+        )
+        db.add(p)
+        db.flush()
+        sync_plugin_to_disk(db, p)  # 目录是真相源
+
+        if custom_js:
+            clean_js = index_js.replace(dsh_bundle.AUTO_GEN_MARKER, "// @aws-custom-dsh-bundle")
+            idx_file = plugin_dir(key) / "index.js"
+            idx_file.write_text(clean_js, encoding="utf-8")
+            try:
+                tool_names, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
+            except Exception:
+                delete_plugin_dir(key)
+                db.rollback()
+                raise
+            p.extension_point = resolved_ep
+            if resolved_ep in ("ToolProvider", "HostPlugin", "ClientUI"):
+                p.slot_semantics = "pipeline"
+            p.config = next_cfg
+            if not p.mechanism:
+                hooks = next_cfg.get("_dsh_hooks") or []
+                p.mechanism = (
+                    f"自定义 DSH Cordis Host 插件：暴露工具 {', '.join(tool_names)}。"
+                    if tool_names
+                    else f"自定义 DSH Cordis Host 插件（注册钩子 {', '.join(hooks) or 'apply(ctx, config)'}）。"
+                )
+            sync_plugin_to_disk(db, p)
+            _sync_custom_aws_bundle_meta(p)
+        else:
+            try:
+                _tools, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
+                p.config = next_cfg
+                if _tools:
+                    p.extension_point = resolved_ep
+                sync_plugin_to_disk(db, p)
+            except Exception:
+                pass
+
+        audit(db, "plugin.install", target=f"plugin:{key}",
+              detail={"source": source, "source_url": source_url, "extension_point": p.extension_point,
+                      "custom_js": bool(custom_js)})
+        db.commit()
+        asset_sync.mark_synced("plugins", db, item_key=key)
+
+    _invalidate_runtime_and_models(force=bool(custom_js), target_key=key)
     return p
 
 
@@ -383,90 +456,141 @@ def register_installed_bundle(
     overwrite: bool = False,
 ) -> tuple[Plugin, dict]:
     """把已落盘到 plugins/<key>/ 的标准 DSH Bundle 注册/更新到数据库，并自动探测工具与分类。"""
-    from . import plugin_runtime_client
+    from . import asset_sync, plugin_runtime_client
 
     key = _safe_key(str(desc.get("key") or ""))
-    existing = db.query(Plugin).filter(Plugin.key == key).first()
-    if existing and not overwrite:
-        raise ValueError(f"插件 '{key}' 已安装，请先卸载")
+    with asset_sync._LOCK:
+        existing = db.query(Plugin).filter(Plugin.key == key).first()
+        if existing and not overwrite:
+            raise ValueError(f"插件 '{key}' 已安装，请先卸载")
 
-    kind = str(desc.get("kind") or "host")
-    cfg = dict(desc.get("default_config") or {})
-    extra_info = {
-        "kind": kind,
-        "mcp_servers": [],
-        "dsh_tools": [],
-        "dep_warning": str(desc.get("dep_warning") or ""),
-    }
+        kind = str(desc.get("kind") or "host")
+        cfg = dict(desc.get("default_config") or {})
+        extra_info = {
+            "kind": kind,
+            "mcp_servers": [],
+            "dsh_tools": [],
+            "dep_warning": str(desc.get("dep_warning") or ""),
+        }
 
-    if kind == "mcp-bundle":
-        imported_mcps = _import_mcp_entries_from_bundle(db, desc.get("mcp_entries") or [], key)
-        extra_info["mcp_servers"] = imported_mcps
-        ep = "WorkflowNode"
-        slot_sem = "pipeline"
-        cfg["_dsh_kind"] = "mcp-bundle"
-        cfg["_mcp_servers"] = imported_mcps
-        default_mech = f"DSH MCP 配置包：已自动接入 MCP 服务 {', '.join(imported_mcps) or '（无条目）'}。"
-    elif kind == "ui-only":
-        ep = "ClientUI"
-        slot_sem = "pipeline"
-        cfg["_dsh_kind"] = "ui-only"
-        default_mech = "DSH 客户端 UI 主题/界面插件（仅在 DSH 客户端界面生效，不注入后端 Agent 逻辑）。"
-    else:
-        probe_scope = f"_probe_{key}"
-        tool_names: list[str] = []
-        hook_names: list[str] = []
-        section_names: list[str] = []
-        try:
-            caps = plugin_runtime_client.resolve_agent(
-                probe_scope, [{"key": key, "slot": key, "config": cfg}]
-            )
-            tool_names = [t["name"] for t in (caps.get("tools") or []) if t.get("name")]
-            hook_names = [str(h) for h in (caps.get("hooks") or []) if h]
-            section_names = [str(s) for s in (caps.get("sections") or []) if s]
-        except Exception:
-            pass
-        finally:
+        if kind == "mcp-bundle":
+            imported_mcps = _import_mcp_entries_from_bundle(db, desc.get("mcp_entries") or [], key)
+            extra_info["mcp_servers"] = imported_mcps
+            ep = "WorkflowNode"
+            slot_sem = "pipeline"
+            cfg["_dsh_kind"] = "mcp-bundle"
+            cfg["_mcp_servers"] = imported_mcps
+            default_mech = f"DSH MCP 配置包：已自动接入 MCP 服务 {', '.join(imported_mcps) or '（无条目）'}。"
+        elif kind == "ui-only":
+            ep = "ClientUI"
+            slot_sem = "pipeline"
+            cfg["_dsh_kind"] = "ui-only"
+            default_mech = "DSH 客户端 UI 主题/界面插件（仅在 DSH 客户端界面生效，不注入后端 Agent 逻辑）。"
+        else:
+            g_state: dict = {}
             try:
-                plugin_runtime_client.reload(probe_scope)
+                g_caps = plugin_runtime_client.get_global_capabilities()
+                g_state = (g_caps.get("plugin_states") or {}).get(key) or {}
             except Exception:
-                pass
-        extra_info["dsh_tools"] = tool_names
-        extra_info["dsh_hooks"] = hook_names
-        ep = "ToolProvider" if tool_names else (desc.get("extension_point") or "HostPlugin")
-        slot_sem = "pipeline"
-        cfg["_dsh_kind"] = "host"
-        cfg["_dsh_tools"] = tool_names
-        cfg["_dsh_hooks"] = hook_names
-        cfg["_dsh_sections"] = section_names
-        default_mech = (
-            f"DSH Host 插件（Node Cordis 运行时）：暴露工具 {', '.join(tool_names)}。"
-            if tool_names
-            else f"DSH Host 插件（自动注册 Cordis 钩子：{', '.join(hook_names) or 'systemPrompt / 生命周期事件'}）。"
-        )
+                g_state = {}
 
-    p = existing or Plugin(id=new_id("plugin"), key=key)
-    if existing is None:
-        db.add(p)
-    p.name = str(desc.get("title") or desc.get("package_name") or key)
-    p.description = str(desc.get("description") or "")
-    p.mechanism = str(desc.get("mechanism") or default_mech)
-    p.extension_point = ep
-    p.slot_semantics = slot_sem
-    p.config_schema = desc.get("config_schema") or {}
-    p.config = cfg
-    p.builtin = False
-    p.enabled = True
-    p.source = source
-    p.source_url = source_url or str(desc.get("package_name") or "")
-    p.version_str = str(desc.get("version") or "1.0.0")
-    p.author = str(desc.get("author") or "")
-    p.user_editable = True
-    p.install_path = f"plugins/{key}"
-    db.flush()
-    audit(db, "plugin.install", target=f"plugin:{key}", detail={"source": source, **extra_info})
-    sync_plugin_to_disk(db, p)
-    db.commit()
+            probe_scope = f"_probe_{key}"
+            tool_names = list(g_state.get("dsh_tools") or [])
+            hook_names = list(g_state.get("dsh_hooks") or [])
+            section_names = list(g_state.get("dsh_sections") or [])
+            dsh_models = [str(m.get("id")) for m in (g_state.get("dsh_models") or []) if m.get("id")]
+            dsh_routes = [str(r.get("path")) for r in (g_state.get("dsh_web_routes") or []) if r.get("path")]
+            dsh_search = [str(s.get("id")) for s in (g_state.get("dsh_search_providers") or []) if s.get("id")]
+            dsh_cmds = [str(c.get("name")) for c in (g_state.get("dsh_commands") or []) if c.get("name")]
+
+            if "llm" not in (g_state.get("inject") or []):
+                try:
+                    caps = plugin_runtime_client.resolve_agent(
+                        probe_scope, [{"key": key, "slot": key, "config": cfg}]
+                    )
+                    for t in (caps.get("tools") or []):
+                        if t.get("name") and t["name"] not in tool_names:
+                            tool_names.append(t["name"])
+                    for h in (caps.get("hooks") or []):
+                        if h and str(h) not in hook_names:
+                            hook_names.append(str(h))
+                    for s in (caps.get("sections") or []):
+                        if s and str(s) not in section_names:
+                            section_names.append(str(s))
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        plugin_runtime_client.reload(probe_scope)
+                    except Exception:
+                        pass
+
+            extra_info["dsh_tools"] = tool_names
+            extra_info["dsh_hooks"] = hook_names
+            extra_info["dsh_models"] = dsh_models
+            extra_info["dsh_commands"] = dsh_cmds
+            extra_info["dsh_web_routes"] = dsh_routes
+            extra_info["dsh_search_providers"] = dsh_search
+            ep = (
+                "ModelProvider" if dsh_models
+                else ("WebSearchProvider" if dsh_search
+                      else ("ToolProvider" if tool_names else (desc.get("extension_point") or "HostPlugin")))
+            )
+            slot_sem = "pipeline"
+            cfg["_dsh_kind"] = "host"
+            cfg["_dsh_tools"] = tool_names
+            cfg["_dsh_hooks"] = hook_names
+            cfg["_dsh_sections"] = section_names
+            if dsh_models:
+                cfg["_dsh_models"] = dsh_models
+            if dsh_routes:
+                cfg["_dsh_web_routes"] = dsh_routes
+            if dsh_search:
+                cfg["_dsh_search_providers"] = dsh_search
+            if dsh_cmds:
+                cfg["_dsh_commands"] = dsh_cmds
+            caps_desc = []
+            if dsh_models:
+                caps_desc.append(f"接入 {len(dsh_models)} 个对话模型")
+            if tool_names:
+                caps_desc.append(f"工具 {', '.join(tool_names)}")
+            if dsh_search:
+                caps_desc.append(f"联网搜索 {', '.join(dsh_search)}")
+            if dsh_cmds:
+                caps_desc.append(f"斜杠命令 {', '.join('/' + c for c in dsh_cmds)}")
+            if dsh_routes:
+                caps_desc.append(f"{len(dsh_routes)} 个 HTTP 路由")
+            default_mech = (
+                f"DSH Host 插件（Node Cordis 运行时）：{'；'.join(caps_desc)}。"
+                if caps_desc
+                else f"DSH Host 插件（自动注册 Cordis 钩子：{', '.join(hook_names) or 'systemPrompt / 生命周期事件'}）。"
+            )
+
+        p = existing or Plugin(id=new_id("plugin"), key=key)
+        if existing is None:
+            db.add(p)
+        p.name = str(desc.get("title") or desc.get("package_name") or key)
+        p.description = str(desc.get("description") or "")
+        p.mechanism = str(desc.get("mechanism") or default_mech)
+        p.extension_point = ep
+        p.slot_semantics = slot_sem
+        p.config_schema = desc.get("config_schema") or {}
+        p.config = cfg
+        p.builtin = False
+        p.enabled = True
+        p.source = source
+        p.source_url = source_url or str(desc.get("package_name") or "")
+        p.version_str = str(desc.get("version") or "1.0.0")
+        p.author = str(desc.get("author") or "")
+        p.user_editable = True
+        p.install_path = f"plugins/{key}"
+        db.flush()
+        audit(db, "plugin.install", target=f"plugin:{key}", detail={"source": source, **extra_info})
+        sync_plugin_to_disk(db, p)
+        db.commit()
+        asset_sync.mark_synced("plugins", db, item_key=key)
+
+    _invalidate_runtime_and_models(force=False, target_key=key)
     return p, extra_info
 
 
@@ -523,14 +647,21 @@ def parse_bundle_manifest(directory: str | Path) -> dict:
 
 
 def set_enabled(db: Session, key: str, enabled: bool) -> dict:
-    p = db.query(Plugin).filter(Plugin.key == key).first()
-    if not p:
-        raise ValueError(f"插件 '{key}' 不存在")
-    p.enabled = bool(enabled)
-    audit(db, "plugin.enable" if enabled else "plugin.disable", target=f"plugin:{key}")
-    sync_plugin_to_disk(db, p)
-    db.commit()
-    return {"key": key, "enabled": p.enabled}
+    from . import asset_sync
+
+    with asset_sync._LOCK:
+        p = db.query(Plugin).filter(Plugin.key == key).first()
+        if not p:
+            raise ValueError(f"插件 '{key}' 不存在")
+        p.enabled = bool(enabled)
+        audit(db, "plugin.enable" if enabled else "plugin.disable", target=f"plugin:{key}")
+        sync_plugin_to_disk(db, p)
+        db.commit()
+        asset_sync.mark_synced("plugins", db, item_key=key)
+        res = {"key": key, "enabled": p.enabled}
+
+    _invalidate_runtime_and_models(force=False, target_key=key)
+    return res
 
 
 def update_plugin(db: Session, key: str, *, name: str = "", description: str = "",
@@ -538,90 +669,124 @@ def update_plugin(db: Session, key: str, *, name: str = "", description: str = "
                   config_schema: dict | None = None, index_js: str | None = None) -> dict:
     """修改插件的显示名/简介/运行机制/配置/Cordis 源码。所有插件（含内置）均可修改。"""
     from .artifact_store import plugin_dir
-    from . import dsh_bundle, plugin_runtime_client
-
-    p = db.query(Plugin).filter(Plugin.key == key).first()
-    if not p:
-        raise ValueError(f"插件 '{key}' 不存在")
-
-    d = plugin_dir(key)
-    idx_file = d / "index.js"
-    old_idx = idx_file.read_text(encoding="utf-8", errors="replace") if idx_file.exists() else None
-
-    if name:
-        p.name = name
-    if description:
-        p.description = description
-    if mechanism:
-        p.mechanism = mechanism
-    if config is not None:
-        merged_cfg = dict(config)
-        for internal_k in ("_dsh_kind", "_dsh_tools", "_dsh_hooks", "_dsh_sections", "_mcp_servers"):
-            if internal_k not in merged_cfg and isinstance(p.config, dict) and internal_k in p.config:
-                merged_cfg[internal_k] = p.config[internal_k]
-        p.config = merged_cfg
-    if config_schema is not None:
-        p.config_schema = config_schema
-
-    sync_plugin_to_disk(db, p)
+    from . import asset_sync, dsh_bundle, plugin_runtime_client
 
     custom_js_edited = index_js is not None and bool(index_js.strip())
-    if custom_js_edited:
-        clean_js = index_js.replace(dsh_bundle.AUTO_GEN_MARKER, "// @aws-custom-dsh-bundle")
-        d.mkdir(parents=True, exist_ok=True)
-        idx_file.write_text(clean_js, encoding="utf-8")
-        try:
-            tool_names, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
-        except Exception:
-            if old_idx is not None:
-                idx_file.write_text(old_idx, encoding="utf-8")
-            elif idx_file.exists():
-                idx_file.unlink()
-            try:
-                plugin_runtime_client.reload()
-            except Exception:
-                pass
-            db.rollback()
-            raise
-        p.config = next_cfg
-        p.extension_point = resolved_ep
-        if resolved_ep in ("ToolProvider", "HostPlugin", "ClientUI"):
-            p.slot_semantics = "pipeline"
-        sync_plugin_to_disk(db, p)
-        _sync_custom_aws_bundle_meta(p)
-    else:
-        _sync_custom_aws_bundle_meta(p)
-        try:
-            plugin_runtime_client.reload()
-        except Exception:
-            pass
+    with asset_sync._LOCK:
+        p = db.query(Plugin).filter(Plugin.key == key).first()
+        if not p:
+            raise ValueError(f"插件 '{key}' 不存在")
 
-    audit(db, "plugin.update", target=f"plugin:{key}", detail={"custom_js_edited": custom_js_edited})
-    db.commit()
-    return {
-        "key": key,
-        "name": p.name,
-        "description": p.description,
-        "mechanism": p.mechanism,
-        "extension_point": p.extension_point,
-        "config": p.config,
-        "dsh_tools": (p.config or {}).get("_dsh_tools", []),
-        "dsh_hooks": (p.config or {}).get("_dsh_hooks", []),
-    }
+        d = plugin_dir(key)
+        idx_file = d / "index.js"
+        old_idx = idx_file.read_text(encoding="utf-8", errors="replace") if idx_file.exists() else None
+
+        if name:
+            p.name = name
+        if description:
+            p.description = description
+        if mechanism:
+            p.mechanism = mechanism
+        if config is not None:
+            merged_cfg = dict(config)
+            for internal_k in (
+                "_dsh_kind", "_dsh_tools", "_dsh_hooks", "_dsh_sections", "_mcp_servers",
+                "_dsh_models", "_dsh_web_routes", "_dsh_search_providers", "_dsh_commands",
+            ):
+                if internal_k not in merged_cfg and isinstance(p.config, dict) and internal_k in p.config:
+                    merged_cfg[internal_k] = p.config[internal_k]
+            p.config = merged_cfg
+        if config_schema is not None:
+            p.config_schema = config_schema
+
+        sync_plugin_to_disk(db, p)
+
+        if custom_js_edited:
+            clean_js = index_js.replace(dsh_bundle.AUTO_GEN_MARKER, "// @aws-custom-dsh-bundle")
+            d.mkdir(parents=True, exist_ok=True)
+            idx_file.write_text(clean_js, encoding="utf-8")
+            try:
+                tool_names, resolved_ep, next_cfg = _probe_and_apply_runtime_caps(key, p.config or {}, p.extension_point)
+            except Exception:
+                if old_idx is not None:
+                    idx_file.write_text(old_idx, encoding="utf-8")
+                elif idx_file.exists():
+                    idx_file.unlink()
+                try:
+                    plugin_runtime_client.reload(force=True, target_key=key)
+                except Exception:
+                    pass
+                db.rollback()
+                raise
+            p.config = next_cfg
+            p.extension_point = resolved_ep
+            if resolved_ep in ("ToolProvider", "HostPlugin", "ClientUI"):
+                p.slot_semantics = "pipeline"
+            sync_plugin_to_disk(db, p)
+            _sync_custom_aws_bundle_meta(p)
+        else:
+            _sync_custom_aws_bundle_meta(p)
+
+        audit(db, "plugin.update", target=f"plugin:{key}", detail={"custom_js_edited": custom_js_edited})
+        db.commit()
+        asset_sync.mark_synced("plugins", db, item_key=key)
+        result = {
+            "key": key,
+            "name": p.name,
+            "description": p.description,
+            "mechanism": p.mechanism,
+            "extension_point": p.extension_point,
+            "config": p.config,
+            "dsh_tools": (p.config or {}).get("_dsh_tools", []),
+            "dsh_hooks": (p.config or {}).get("_dsh_hooks", []),
+        }
+
+    if custom_js_edited or config is not None:
+        _invalidate_runtime_and_models(force=custom_js_edited, target_key=key)
+    return result
 
 
 def uninstall_plugin(db: Session, key: str) -> bool:
     """卸载插件（所有插件均可卸载/删除）。"""
-    p = db.query(Plugin).filter(Plugin.key == key).first()
-    if not p:
-        return False
     from .artifact_store import delete_plugin_dir
+    from . import asset_sync
 
-    db.delete(p)
-    audit(db, "plugin.uninstall", target=f"plugin:{key}", detail={"source": p.source})
-    delete_plugin_dir(key)
-    db.commit()
+    with asset_sync._LOCK:
+        p = db.query(Plugin).filter(Plugin.key == key).first()
+        if not p:
+            return False
+        db.delete(p)
+        audit(db, "plugin.uninstall", target=f"plugin:{key}", detail={"source": p.source})
+        delete_plugin_dir(key)
+        db.commit()
+        asset_sync.mark_synced("plugins", db, item_key=key)
+
+    _invalidate_runtime_and_models(force=False, target_key=key)
     return True
+
+
+def _has_plugin_icon(d) -> bool:
+    cands = ["icon.svg", "icon.png", "icons/icon.png", f"icons/{d.name}-128.png"]
+    pkg_file = d / "package.json"
+    if pkg_file.is_file():
+        try:
+            pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+            if isinstance(pkg.get("icon"), str) and pkg["icon"].strip():
+                cands.insert(0, pkg["icon"].strip())
+            exp_icon = (pkg.get("exports") or {}).get("./icon")
+            if isinstance(exp_icon, str) and exp_icon.strip():
+                cands.insert(0, exp_icon.strip())
+        except Exception:
+            pass
+    base = str(d.resolve())
+    for rel in cands:
+        try:
+            cand = (d / rel).resolve()
+            if str(cand).startswith(base) and cand.is_file():
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def to_dict(p: Plugin) -> dict:
@@ -629,11 +794,7 @@ def to_dict(p: Plugin) -> dict:
 
     cfg = p.config or {}
     d = plugin_dir(p.key)
-    has_icon = (
-        (d / "icon.svg").is_file()
-        or (d / "icon.png").is_file()
-        or (d / "icons" / "icon.png").is_file()
-    )
+    has_icon = _has_plugin_icon(d)
     has_detail = (d / "README.md").is_file() or (d / "detail.zh.md").is_file() or (d / "detail.en.md").is_file()
     return {
         "id": p.id, "key": p.key, "name": p.name, "description": p.description,
@@ -648,6 +809,10 @@ def to_dict(p: Plugin) -> dict:
         "dsh_tools": cfg.get("_dsh_tools", []),
         "dsh_hooks": cfg.get("_dsh_hooks", []),
         "dsh_sections": cfg.get("_dsh_sections", []),
+        "dsh_models": cfg.get("_dsh_models", []),
+        "dsh_web_routes": cfg.get("_dsh_web_routes", []),
+        "dsh_search_providers": cfg.get("_dsh_search_providers", []),
+        "dsh_commands": cfg.get("_dsh_commands", []),
         "mcp_servers": cfg.get("_mcp_servers", []),
         "has_icon": has_icon,
         "has_detail": has_detail,

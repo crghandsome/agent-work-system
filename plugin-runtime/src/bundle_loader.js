@@ -110,7 +110,12 @@ export function inspectBundleDir(dirPath) {
   const mechanism = awsMeta.mechanism || legacy?.mechanism || '';
 
   const entry = resolveEntryPath(absDir, pkg, patchRows);
-  const hasClient = Boolean(pkg?.dsh?.client || pkg?.exports?.['./client'] || fs.existsSync(path.join(absDir, 'client.js')));
+  const hasClient = Boolean(
+    pkg?.dsh?.client
+    || pkg?.exports?.['./client']
+    || fs.existsSync(path.join(absDir, 'client.js'))
+    || fs.existsSync(path.join(absDir, 'lib', 'client.js')),
+  );
   const mcpEntries = patchRows
     .filter((r) => String(r.name || '') === '@deepseek-ai/dsh-mcp-client' && !r.disabled)
     .map((r) => ({ id: r.id || key, ...(r.config || {}) }));
@@ -126,6 +131,12 @@ export function inspectBundleDir(dirPath) {
 
   const patchCfg = patchRows.find((r) => r.config && typeof r.config === 'object' && String(r.name || '') !== '@deepseek-ai/dsh-mcp-client')?.config || {};
   const defaultConfig = { ...patchCfg, ...(legacy?.config || {}) };
+  const entryId = String(
+    patchRows.find((r) => !r.disabled && r.id && String(r.name || '') !== '@deepseek-ai/dsh-mcp-client')?.id || key,
+  );
+  const enabled = legacy?.enabled !== undefined
+    ? Boolean(legacy.enabled)
+    : (awsMeta.enabled !== undefined ? Boolean(awsMeta.enabled) : true);
 
   const iconCandidates = [
     pkg?.icon,
@@ -148,6 +159,8 @@ export function inspectBundleDir(dirPath) {
 
   return {
     key,
+    entry_id: entryId,
+    enabled,
     package_name: pkg?.name || key,
     version: pkg?.version || legacy?.version || '1.0.0',
     title,
@@ -168,7 +181,7 @@ export function inspectBundleDir(dirPath) {
   };
 }
 
-function normalizeInjectDeps(rawInject) {
+export function normalizeInjectDeps(rawInject) {
   if (Array.isArray(rawInject)) {
     return rawInject.map((x) => String(x)).filter(Boolean);
   }
@@ -271,10 +284,28 @@ export async function mountAgentPlugins({ pluginsDir, storageDir, agentScope = '
       continue;
     }
 
-    const host = createHostContext({ agentScope, pluginKey: key, storageDir });
+    const host = createHostContext({
+      agentScope,
+      pluginKey: key,
+      entryId: desc.entry_id || key,
+      storageDir,
+    });
     const mergedCfg = { ...(desc.default_config || {}), ...cfg };
     try {
       const { mod, inject } = await loadPluginModule(desc.entry);
+      if (inject.includes('llm') || inject.includes('webServer') || inject.includes('web-server')) {
+        // Provider / daemon plugins run once in GlobalHost; do not spin duplicate background servers per Agent
+        host.dispose();
+        mounts.push({
+          key,
+          slot,
+          status: 'active',
+          delegatedToGlobal: true,
+          host: null,
+          desc,
+        });
+        continue;
+      }
       const missing = inject.filter((d) => !SUPPORTED_SERVICES.has(d) && host.ctx.get(d) === undefined);
       if (missing.length) {
         host.dispose();

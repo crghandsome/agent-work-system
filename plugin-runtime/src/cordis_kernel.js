@@ -11,7 +11,28 @@ export const SUPPORTED_SERVICES = new Set([
   'storageDomain',
   'agent-loop',
   'settings',
+  'llm',
+  'webServer',
+  'web-server',
+  'web',
+  'commands',
+  'locale',
 ]);
+
+function normalizeInjectSpec(rawInject) {
+  if (Array.isArray(rawInject)) {
+    return rawInject.map((x) => String(x)).filter(Boolean);
+  }
+  if (rawInject && typeof rawInject === 'object') {
+    if (Array.isArray(rawInject.required)) {
+      return rawInject.required.map((x) => String(x)).filter(Boolean);
+    }
+    return Object.entries(rawInject)
+      .filter(([, meta]) => meta === true || meta?.required !== false)
+      .map(([k]) => String(k));
+  }
+  return [];
+}
 
 function safeSegment(raw, fallback = 'default') {
   const s = String(raw || '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
@@ -127,7 +148,14 @@ export async function runWaterfall(listeners, initialPayload = {}) {
 /**
  * 创建面向单个插件实例（Scoped to agentScope + pluginKey）的 DSH Cordis 兼容 Host Context。
  */
-export function createHostContext({ agentScope = 'default', pluginKey = 'plugin', storageDir = '/srv/data/artifacts/plugin-storage' } = {}) {
+export function createHostContext({
+  agentScope = 'default',
+  pluginKey = 'plugin',
+  entryId = '',
+  storageDir = '/srv/data/artifacts/plugin-storage',
+  sharedServices = null,
+  sharedEmitter = null,
+} = {}) {
   const disposers = [];
   const services = new Map();
   const sections = [];
@@ -142,6 +170,28 @@ export function createHostContext({ agentScope = 'default', pluginKey = 'plugin'
   services.set('storage', storage);
   services.set('storage-domain', storage);
   services.set('storageDomain', storage);
+
+  const localeApi = sharedServices?.locale || {
+    resolveText(val, lang = 'zh') {
+      if (typeof val === 'string') return val;
+      if (val && typeof val === 'object') {
+        return val[lang] ?? val['zh-CN'] ?? val.zh ?? val.en ?? Object.values(val)[0];
+      }
+      return undefined;
+    },
+  };
+  services.set('locale', localeApi);
+
+  const makeLogger = (scopeName) => {
+    const prefix = `[plugin:${scopeName || pluginKey}]`;
+    return {
+      info: (...a) => console.log(prefix, ...a),
+      warn: (...a) => console.warn(prefix, ...a),
+      error: (...a) => console.error(prefix, ...a),
+      debug: (...a) => console.debug(prefix, ...a),
+    };
+  };
+  const loggerFn = Object.assign((scopeName) => makeLogger(scopeName), makeLogger(pluginKey));
 
   const systemPrompt = {
     section({ name, order = 5000, text }) {
@@ -187,9 +237,11 @@ export function createHostContext({ agentScope = 'default', pluginKey = 'plugin'
         pluginKey,
       };
       tools.push(norm);
+      const sharedUnreg = sharedServices?.tools?.register ? sharedServices.tools.register(norm) : null;
       const dispose = () => {
         const idx = tools.indexOf(norm);
         if (idx >= 0) tools.splice(idx, 1);
+        if (typeof sharedUnreg === 'function') sharedUnreg();
       };
       disposers.push(dispose);
       return dispose;
@@ -219,13 +271,104 @@ export function createHostContext({ agentScope = 'default', pluginKey = 'plugin'
   };
   services.set('tools', toolsApi);
 
+  const bindScopedService = (serviceKey, targetApi) => {
+    if (!targetApi) return undefined;
+    services.set(serviceKey, targetApi);
+    return targetApi;
+  };
+
+  if (sharedServices) {
+    if (sharedServices.llm) {
+      const scopedLlm = {
+        ...sharedServices.llm,
+        registerAdapter: (providers, adapter) => {
+          const handle = sharedServices.llm.registerAdapter(providers, adapter, pluginKey);
+          disposers.push(handle);
+          return handle;
+        },
+        registerConfigurableProviders: (entries) => {
+          const handle = sharedServices.llm.registerConfigurableProviders(entries, pluginKey);
+          disposers.push(handle);
+          return handle;
+        },
+        registerModelDiscovery: (ns, fn) => {
+          const handle = sharedServices.llm.registerModelDiscovery(ns, fn, pluginKey);
+          disposers.push(handle);
+          return handle;
+        },
+      };
+      bindScopedService('llm', scopedLlm);
+    }
+    if (sharedServices.settings) {
+      const scopedSettings = {
+        ...sharedServices.settings,
+        configure: (policy, fiber) => {
+          const d = sharedServices.settings.configure(policy, fiber || ctx.fiber);
+          disposers.push(d);
+          return d;
+        },
+      };
+      bindScopedService('settings', scopedSettings);
+    }
+    if (sharedServices.webServer) {
+      const scopedWebServer = {
+        ...sharedServices.webServer,
+        register: (route) => {
+          const d = sharedServices.webServer.register(route, pluginKey);
+          disposers.push(d);
+          return d;
+        },
+      };
+      bindScopedService('webServer', scopedWebServer);
+      bindScopedService('web-server', scopedWebServer);
+    }
+    if (sharedServices.web) {
+      const scopedWeb = {
+        ...sharedServices.web,
+        registerSearchProvider: (provider) => {
+          const d = sharedServices.web.registerSearchProvider(provider, pluginKey);
+          disposers.push(d);
+          return d;
+        },
+        registerFetchProvider: (provider) => {
+          const d = sharedServices.web.registerFetchProvider(provider, pluginKey);
+          disposers.push(d);
+          return d;
+        },
+      };
+      bindScopedService('web', scopedWeb);
+    }
+    if (sharedServices.commands) {
+      const scopedCommands = {
+        ...sharedServices.commands,
+        register: (definition) => {
+          const d = sharedServices.commands.register(definition, pluginKey);
+          disposers.push(d);
+          return d;
+        },
+      };
+      bindScopedService('commands', scopedCommands);
+    }
+  }
+
+  const effectiveNs = entryId || pluginKey;
   const ctx = {
     agentScope,
     pluginKey,
+    fiber: {
+      uid: pluginKey,
+      entry: { options: { id: effectiveNs, name: pluginKey } },
+    },
+    locale: localeApi,
     systemPrompt,
     tools: toolsApi,
     storage,
     storageDomain: storage,
+    ...(services.has('llm') ? { llm: services.get('llm') } : {}),
+    ...(services.has('settings') ? { settings: services.get('settings') } : {}),
+    ...(services.has('webServer') ? { webServer: services.get('webServer') } : {}),
+    ...(services.has('web') ? { web: services.get('web') } : {}),
+    ...(services.has('commands') ? { commands: services.get('commands') } : {}),
     effect(fn) {
       if (typeof fn !== 'function') return () => {};
       const cleanup = fn(ctx);
@@ -243,13 +386,34 @@ export function createHostContext({ agentScope = 'default', pluginKey = 'plugin'
       return () => {};
     },
     inject(deps, cb) {
-      const reqs = Array.isArray(deps) ? deps : [];
+      if (typeof cb !== 'function') return () => {};
+      const reqs = normalizeInjectSpec(deps);
       const missing = reqs.filter((d) => !SUPPORTED_SERVICES.has(d) && !services.has(d));
       if (missing.length) {
         inactiveReasons.push(`Missing optional services: ${missing.join(', ')}`);
         return () => {};
       }
-      return ctx.effect(() => cb(ctx));
+      // Defer inject callbacks via microtask so synchronous declarations inside apply() finish first (avoiding TDZ)
+      let disposed = false;
+      let innerCleanup = null;
+      const p = Promise.resolve()
+        .then(() => {
+          if (disposed) return null;
+          return ctx.effect(() => cb(ctx));
+        })
+        .then((fn) => {
+          if (typeof fn === 'function') innerCleanup = fn;
+        });
+      asyncTasks.push(p);
+      const cancel = () => {
+        disposed = true;
+        if (typeof innerCleanup === 'function') {
+          const ret = innerCleanup();
+          if (ret && typeof ret.then === 'function') ret.catch(() => {});
+        }
+      };
+      disposers.push(cancel);
+      return cancel;
     },
     set(name, val) {
       services.set(name, val);
@@ -266,26 +430,35 @@ export function createHostContext({ agentScope = 'default', pluginKey = 'plugin'
       if (!listeners.has(key)) listeners.set(key, []);
       const arr = listeners.get(key);
       arr.push(listener);
+      const sharedOff = sharedEmitter ? sharedEmitter.on(key, listener) : null;
       const dispose = () => {
         const idx = arr.indexOf(listener);
         if (idx >= 0) arr.splice(idx, 1);
+        if (typeof sharedOff === 'function') sharedOff();
       };
       disposers.push(dispose);
       return dispose;
     },
-    logger(name) {
-      const prefix = `[plugin:${name || pluginKey}]`;
-      return {
-        info: (...a) => console.log(prefix, ...a),
-        warn: (...a) => console.warn(prefix, ...a),
-        error: (...a) => console.error(prefix, ...a),
-        debug: (...a) => console.debug(prefix, ...a),
-      };
+    emit(eventName, ...args) {
+      const key = String(eventName || '');
+      if (!key) return;
+      if (sharedEmitter) sharedEmitter.emit(key, ...args);
+      const arr = listeners.get(key);
+      if (arr) {
+        for (const fn of [...arr]) {
+          try {
+            fn(...args);
+          } catch (err) {
+            console.error(`[plugin:${pluginKey}] listener ${key} error:`, err);
+          }
+        }
+      }
     },
+    logger: loggerFn,
   };
 
   async function waitReady() {
-    if (asyncTasks.length) {
+    while (asyncTasks.length) {
       await Promise.all(asyncTasks.splice(0));
     }
   }
@@ -294,7 +467,12 @@ export function createHostContext({ agentScope = 'default', pluginKey = 'plugin'
     while (disposers.length) {
       const fn = disposers.pop();
       try {
-        if (typeof fn === 'function') fn();
+        if (typeof fn === 'function') {
+          const ret = fn();
+          if (ret && typeof ret.then === 'function') {
+            ret.catch((err) => console.error(`[plugin:${pluginKey}] async dispose error:`, err));
+          }
+        }
       } catch (err) {
         console.error(`[plugin:${pluginKey}] dispose error:`, err);
       }

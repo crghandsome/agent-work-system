@@ -258,6 +258,7 @@ def _upsert_plugin_from_disk(db: Session, dir_name: str) -> bool:
 
 def sync_plugins(db: Session, force: bool = False) -> bool:
     """双向同步 plugins/ 目录与 Plugin 表。"""
+    from sqlalchemy.exc import IntegrityError
     from .artifact_store import delete_plugin_dir
     from .plugin_service import sync_plugin_to_disk
 
@@ -276,7 +277,10 @@ def sync_plugins(db: Session, force: bool = False) -> bool:
                     _upsert_plugin_from_disk(db, key)
                     changed = True
             if changed:
-                db.commit()
+                try:
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
                 cur_db = _db_plugins_sig(db)
             st.update(init=True, disk=cur_disk, db=cur_db, ts=time.time())
             return changed
@@ -310,7 +314,10 @@ def sync_plugins(db: Session, force: bool = False) -> bool:
                     changed = True
 
         if changed:
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
         st.update(init=True, disk=_scan_plugins_sig(), db=_db_plugins_sig(db), ts=time.time())
         return changed
 

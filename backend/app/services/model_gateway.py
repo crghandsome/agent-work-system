@@ -41,11 +41,17 @@ MODEL_CATALOG: dict[str, str] = {
     "qwen3.8-flash": "qwen",
 }
 
-# 动态拉取缓存（5 分钟 TTL）：保存两个网关返回的全部模型及其归属 provider（"primary" | "qwen"）
+# 动态拉取缓存（5 分钟 TTL）：保存网关与 DSH 插件返回的可用模型及其归属 provider
 _MODELS_CACHE_TTL = 300.0
 _models_cache_at: float = 0.0
 _models_cache_list: list[dict] = []
 _model_provider_map: dict[str, str] = {}
+
+
+def invalidate_models_cache() -> None:
+    """在插件启停/安装/卸载或刷新目录时清空模型列表缓存。"""
+    global _models_cache_at
+    _models_cache_at = 0.0
 
 
 def _fetch_endpoint_models(base_url: str, api_key: str) -> list[str]:
@@ -125,6 +131,39 @@ def _refresh_models_cache(force: bool = False) -> list[dict]:
     for mid in sorted(qwen_ids, key=str.lower):
         _add(mid, "qwen", "百炼")
 
+    # 追加全局启用的 DSH Model Provider 插件注册的模型（如 dsh-connect-workbuddy 等）
+    try:
+        from . import plugin_runtime_client
+
+        plugin_models = plugin_runtime_client.list_llm_models()
+        for pm in plugin_models:
+            pmid = str(pm.get("id") or "").strip()
+            raw_id = str(pm.get("raw_id") or "").strip()
+            if not pmid or pmid in seen:
+                continue
+            seen.add(pmid)
+            prov_map[pmid] = f"dsh_plugin:{pmid}"
+            prov_map[pmid.lower()] = f"dsh_plugin:{pmid}"
+            if raw_id and raw_id not in prov_map:
+                prov_map[raw_id] = f"dsh_plugin:{pmid}"
+                prov_map[raw_id.lower()] = f"dsh_plugin:{pmid}"
+            badge = pm.get("badge")
+            badge_txt = badge.get("text") if isinstance(badge, dict) else ""
+            base_label = str(pm.get("label") or raw_id or pmid)
+            label = f"{base_label} · {badge_txt}" if badge_txt else base_label
+            entries.append({
+                "id": pmid,
+                "label": label,
+                "provider": str(pm.get("provider_label") or pm.get("provider") or "DSH 插件"),
+                "plugin_key": str(pm.get("plugin_key") or ""),
+                "thinking": bool(pm.get("reasoning", False)),
+                "context_window": pm.get("context_window") or 0,
+                "input_modalities": pm.get("input_modalities") or ["text"],
+                "default": (not entries),
+            })
+    except Exception:
+        pass
+
     if not entries:
         _add(s.anthropic_model, "primary", "Default", is_default=True)
 
@@ -134,6 +173,16 @@ def _refresh_models_cache(force: bool = False) -> list[dict]:
     return entries
 
 
+def is_plugin_model(model: str = "") -> bool:
+    target = (model or "").strip()
+    if not target:
+        return False
+    if not _model_provider_map:
+        _refresh_models_cache()
+    prov = _model_provider_map.get(target) or _model_provider_map.get(target.lower()) or ""
+    return prov.startswith("dsh_plugin:") or "/" in target
+
+
 def resolve_model_endpoint(model: str = "") -> tuple[str, str, str, dict | None, int | None]:
     """根据模型 ID 解析对应的 (base_url, api_key, resolved_model, extra_body, max_tokens)。
 
@@ -141,10 +190,20 @@ def resolve_model_endpoint(model: str = "") -> tuple[str, str, str, dict | None,
     """
     s = get_settings()
     target = (model or "").strip() or s.anthropic_model
-    if not _model_provider_map and (s.qwen_base_url or s.anthropic_base_url):
+    if not _model_provider_map:
         _refresh_models_cache()
 
     prov = _model_provider_map.get(target) or _model_provider_map.get(target.lower())
+    if (prov and prov.startswith("dsh_plugin:")) or ("/" in target and prov is None):
+        plugin_mid = prov.split(":", 1)[1] if prov and prov.startswith("dsh_plugin:") else target
+        rt_url = (s.plugin_runtime_url or "http://plugin-runtime:8095").rstrip("/")
+        return (
+            f"{rt_url}/llm/v1",
+            "dsh-plugin-runtime",
+            plugin_mid,
+            None,
+            0,
+        )
     is_qwen_host = (
         prov == "qwen"
         or (prov is None and (
@@ -194,8 +253,11 @@ class ModelGateway:
 
         s = get_settings()
         requested = (model or "").strip() or s.anthropic_model
-        # 请求模型优先，其余已配置模型作为 fallback
-        fallbacks = [m for m in MODEL_CATALOG if m != requested and MODEL_CATALOG[m] == "openai"]
+        explicit_plugin = is_plugin_model(requested)
+        # 若显式选择了 DSH 插件模型，只请求该模型通道（不静默偷换为其他网关模型）
+        fallbacks = [] if explicit_plugin else [
+            m for m in MODEL_CATALOG if m != requested and MODEL_CATALOG[m] == "openai"
+        ]
         chain = [requested] + fallbacks
         last_err: Exception | None = None
         broken_hosts: set[str] = set()
@@ -216,13 +278,14 @@ class ModelGateway:
                                  output_tokens=usage.get("output_tokens", 0))
                 return text, usage, resolved_mid
             except GatewayUnavailableError as exc:
-                # 同一网关不可用时熔断该网关，但不影响不同网关的 fallback
                 broken_hosts.add(base_url)
                 last_err = exc
                 continue
             except Exception as exc:  # noqa: BLE001 — 单模型失效可继续下一个
                 last_err = exc
                 continue
+        if explicit_plugin and last_err:
+            return f"DSH 插件模型「{requested}」调用失败：{last_err}", {}, f"plugin_error:{last_err}"
         # 网关不可用：不再返回 mock 伪回答（避免 [mock-llm] 文本泄漏给用户）
         return "模型服务当前不可用（网关返回错误或限流），请稍后重试。", {}, \
             f"unavailable(all_failed: {last_err})" if last_err else "unavailable(no-gateway)"

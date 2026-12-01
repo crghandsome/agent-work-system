@@ -1863,10 +1863,14 @@ let PG_AGENT_ID = null;
 let AVAILABLE_MODELS = null;
 const MODEL_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M5 19l.8 2.2L8 22l-2.2.8L5 25" transform="scale(0.85) translate(1,-1)"/></svg>';
 
-async function loadAvailableModels() {
-  if (Array.isArray(AVAILABLE_MODELS) && AVAILABLE_MODELS.length) return AVAILABLE_MODELS;
+function invalidateAvailableModels() {
+  AVAILABLE_MODELS = null;
+}
+
+async function loadAvailableModels(force = false) {
+  if (!force && Array.isArray(AVAILABLE_MODELS) && AVAILABLE_MODELS.length) return AVAILABLE_MODELS;
   try {
-    const d = await api('/models');
+    const d = await api(force ? '/models?refresh=true' : '/models');
     AVAILABLE_MODELS = Array.isArray(d?.models) && d.models.length ? d.models : [];
   } catch {
     AVAILABLE_MODELS = [];
@@ -1944,12 +1948,19 @@ chat: async () => {
                 </div>
               </div>
             </div>
-            <div class="chat-foot">通用主 Agent · 处理中可继续发消息，它们会进入上方队列，可编辑或删除</div>
+            <div class="chat-foot" id="chat-foot-hint">通用主 Agent · 处理中可继续发消息，它们会进入上方队列，可编辑或删除</div>
           </div>
         </div>
       </div>
     </div>`;
   mountModelSwitcher($('#chat-model-sel'), 'chat', { allowDefault: false });
+  api('/plugins/commands').then(d => {
+    const cmds = Array.isArray(d?.commands) ? d.commands : [];
+    const el = $('#chat-foot-hint');
+    if (el && cmds.length) {
+      el.textContent = `通用主 Agent · 可用插件命令：${cmds.map(c => '/' + c.name).join('、')} · 处理中可继续发消息`;
+    }
+  }).catch(() => {});
   // 恢复上次会话（含页面刷新后的持久化会话 ID）
   await orchLoadSessions();
   if (!document.querySelector('#orch-body')) return;
@@ -2955,8 +2966,23 @@ let PLUGIN_CAT = '全部';
 function plCategoryOf(p) {
   if (p.dsh_kind === 'ui-only' || p.extension_point === 'ClientUI') return '客户端 UI';
   if (p.dsh_kind === 'mcp-bundle') return 'MCP 配置包';
+  if ((Array.isArray(p.dsh_models) && p.dsh_models.length > 0) || p.extension_point === 'ModelProvider') return '模型供应商';
+  if ((Array.isArray(p.dsh_search_providers) && p.dsh_search_providers.length > 0) || p.extension_point === 'WebSearchProvider') return '联网搜索';
+  if (Array.isArray(p.dsh_commands) && p.dsh_commands.length > 0) return '斜杠命令';
   if (Array.isArray(p.dsh_tools) && p.dsh_tools.length > 0) return '工具插件';
   return 'Host 能力';
+}
+
+function plSummaryExtra(info) {
+  if (!info) return '';
+  return [
+    info.dsh_models?.length ? `模型 ${info.dsh_models.length} 个` : '',
+    info.dsh_tools?.length ? `工具: ${info.dsh_tools.join(', ')}` : '',
+    info.dsh_search_providers?.length ? `搜索: ${info.dsh_search_providers.join(', ')}` : '',
+    info.dsh_commands?.length ? `命令: ${info.dsh_commands.map(c => '/' + c).join(', ')}` : '',
+    info.mcp_servers?.length ? `MCP: ${info.mcp_servers.join(', ')}` : '',
+    info.dep_warning ? `提示: ${info.dep_warning}` : '',
+  ].filter(Boolean).join('；');
 }
 
 window.refreshPlugins = async () => {
@@ -2989,13 +3015,24 @@ function renderPlugins() {
     const src = PL_SRC_LABELS[p.source] || p.source;
     const tools = Array.isArray(p.dsh_tools) ? p.dsh_tools : [];
     const hooks = Array.isArray(p.dsh_hooks) ? p.dsh_hooks : [];
+    const models = Array.isArray(p.dsh_models) ? p.dsh_models : [];
+    const searchProvs = Array.isArray(p.dsh_search_providers) ? p.dsh_search_providers : [];
+    const cmds = Array.isArray(p.dsh_commands) ? p.dsh_commands : [];
+    const routes = Array.isArray(p.dsh_web_routes) ? p.dsh_web_routes : [];
     const mcps = Array.isArray(p.mcp_servers) ? p.mcp_servers : [];
     const iconHtml = p.has_icon
       ? `<img class="pl-ic" src="/plugins/${encodeURIComponent(p.key)}/icon" alt="" onerror="this.style.display='none'">`
       : `<span class="pl-ic-svg">${esc((p.name || p.key || '?').slice(0, 1).toUpperCase())}</span>`;
     let kindTag = `<span class="tag ok">DSH 兼容</span>`;
-    if (p.dsh_kind === 'ui-only') kindTag = `<span class="tag warn" title="仅在 DSH 桌面/Web 客户端界面生效，不注入后端 Agent 逻辑">仅限 DSH UI</span>`;
+    if (p.runtime_status === 'error') kindTag = `<span class="tag bad" title="${esc(p.runtime_error || '运行异常')}">挂载失败</span>`;
+    else if (p.dsh_kind === 'ui-only') kindTag = `<span class="tag warn" title="仅在 DSH 桌面/Web 客户端界面生效，不注入后端 Agent 逻辑">仅限 DSH UI</span>`;
     else if (p.dsh_kind === 'mcp-bundle') kindTag = `<span class="tag ok" title="已接入 MCP: ${esc(mcps.join(', '))}">DSH MCP${mcps.length ? ' · ' + mcps.length : ''}</span>`;
+    const modelNames = models.map(m => typeof m === 'string' ? m : (m.label || m.id || '')).filter(Boolean);
+    const modelTag = models.length ? `<span class="tag acc" title="接入对话模型: ${esc(modelNames.slice(0, 12).join(', '))}">模型 · ${models.length}</span>` : '';
+    const searchTag = searchProvs.length ? `<span class="tag ok" title="联网搜索源">搜索 · ${searchProvs.length}</span>` : '';
+    const cmdNames = cmds.map(c => '/' + (typeof c === 'string' ? c : (c.name || ''))).filter(s => s.length > 1);
+    const cmdTag = cmdNames.length ? `<span class="tag" title="斜杠命令: ${esc(cmdNames.join(', '))}">命令 · ${esc(cmdNames.slice(0, 2).join(', '))}</span>` : '';
+    const routeTag = routes.length ? `<span class="tag" title="HTTP 服务路由: ${routes.length} 条">路由 · ${routes.length}</span>` : '';
     const toolTag = tools.length ? `<span class="tag acc" title="暴露工具: ${esc(tools.join(', '))}">工具 · ${tools.length}</span>` : '';
     const hookTag = hooks.length ? `<span class="tag" title="自动注册的 Cordis 钩子: ${esc(hooks.join(', '))}">钩子 · ${esc(hooks.slice(0, 2).join(', '))}${hooks.length > 2 ? ' +' + (hooks.length - 2) : ''}</span>` : '';
     return `<div class="pl-card ${p.enabled ? '' : 'off'}" data-key="${esc(p.key)}">
@@ -3011,6 +3048,10 @@ function renderPlugins() {
         <span class="tag">${esc(src)}</span>
         <span class="tag">v${esc(p.version)}</span>
         ${kindTag}
+        ${modelTag}
+        ${searchTag}
+        ${cmdTag}
+        ${routeTag}
         ${toolTag}
         ${hookTag}
       </div>
@@ -3045,6 +3086,8 @@ window.plToggle = async (key, enabled) => {
   }
   try {
     await api(`/plugins/${key}/enabled`, {method:'PUT', headers:{'content-type':'application/json'}, body: JSON.stringify({enabled})});
+    invalidateAvailableModels();
+    await refreshPlugins();
   } catch (e) {
     if (row) {
       row.enabled = prev;
@@ -3056,7 +3099,7 @@ window.plToggle = async (key, enabled) => {
 };
 window.plUninstall = async (key) => {
   if (!(await modal({title:'卸载插件', message:`确定卸载插件「${key}」？`, confirmText:'卸载', danger:true}))) return;
-  try { await api(`/plugins/${key}`, {method:'DELETE'}); toast(`已卸载 ${key}`, '完成'); await refreshPlugins(); }
+  try { await api(`/plugins/${key}`, {method:'DELETE'}); invalidateAvailableModels(); toast(`已卸载 ${key}`, '完成'); await refreshPlugins(); }
   catch (e) { toast(e.message, '卸载失败'); }
 };
 window.plDetail = async (key) => {
@@ -3068,9 +3111,16 @@ window.plDetail = async (key) => {
   ]);
   const tools = Array.isArray(p.dsh_tools) ? p.dsh_tools : [];
   const hooks = Array.isArray(p.dsh_hooks) ? p.dsh_hooks : [];
+  const models = Array.isArray(p.dsh_models) ? p.dsh_models : [];
+  const cmds = Array.isArray(p.dsh_commands) ? p.dsh_commands : [];
+  const searchProvs = Array.isArray(p.dsh_search_providers) ? p.dsh_search_providers : [];
+  const routes = Array.isArray(p.dsh_web_routes) ? p.dsh_web_routes : [];
   const mcps = Array.isArray(p.mcp_servers) ? p.mcp_servers : [];
-  await modal({
-    title: p.name, confirmText: '关闭', cancelText: '', width: '680px',
+  const usageRoute = routes.find(r => r.path === `/plugins/${key}/usage`);
+  const checkinRoute = routes.find(r => r.path === `/plugins/${key}/checkin`);
+  const isModelProvider = models.length > 0 || p.extension_point === 'ModelProvider' || Boolean(usageRoute);
+  const pm = modal({
+    title: p.name, confirmText: '关闭', cancelText: '', width: '700px',
     html: `
       <div class="d" style="margin-bottom:8px">${esc(p.description || '暂无说明')}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
@@ -3078,10 +3128,26 @@ window.plDetail = async (key) => {
         <span class="tag">${esc(PL_SRC_LABELS[p.source]||p.source)}</span>
         <span class="tag">v${esc(p.version)}</span>
         <span class="tag ok">${esc(p.dsh_kind || 'host')}</span>
+        ${models.length ? `<span class="tag acc">模型 · ${models.length}</span>` : ''}
+        ${cmds.map(c => `<span class="tag">/${esc(typeof c === 'string' ? c : c.name)}</span>`).join('')}
+        ${searchProvs.map(s => `<span class="tag ok">搜索: ${esc(typeof s === 'string' ? s : (s.title || s.id))}</span>`).join('')}
         ${tools.map(t => `<span class="tag acc">工具: ${esc(t)}</span>`).join('')}
         ${hooks.map(h => `<span class="tag">钩子: ${esc(h)}</span>`).join('')}
         ${mcps.map(m => `<span class="tag ok">MCP: ${esc(m)}</span>`).join('')}
       </div>
+      ${p.runtime_error ? `<div class="d" style="color:var(--err);margin-bottom:8px">运行时异常：${esc(p.runtime_error)}</div>` : ''}
+      ${isModelProvider ? `<div style="border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:12px;background:var(--bg2)">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="font-size:12.5px;font-weight:600">模型与账号状态</div>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="ghost" style="padding:4px 10px;font-size:12px" id="pl-d-refresh-models">🔄 刷新模型目录</button>
+            ${checkinRoute ? `<button type="button" class="ghost" style="padding:4px 10px;font-size:12px" id="pl-d-checkin">📅 每日签到</button>` : ''}
+          </div>
+        </div>
+        <div id="pl-d-provider-status" class="d" style="margin-top:6px;font-size:12px">${usageRoute ? '正在查询本地账号与积分状态…' : `已挂载 ${models.length} 个模型，可在「智能对话」或 Playground 左下角模型菜单切换选用。`}</div>
+        ${models.length ? `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">${models.slice(0, 24).map(m => `<span class="tag">${esc(typeof m === 'string' ? m : (m.id || m.label))}</span>`).join('')}</div>` : ''}
+      </div>` : ''}
+      ${routes.length ? `<div class="d" style="font-size:12px;margin-bottom:8px"><b>宿主 HTTP 路由</b>：${routes.map(r => `<code>${esc(r.path)}</code>`).join('、')}</div>` : ''}
       <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">运行机制（如何驱动 LLM / Cordis 运行时）</div>
       <div class="d" style="line-height:1.7">${esc(p.mechanism || '该插件按 DSH Cordis 标准运行。')}</div>
       <div style="font-size:12.5px;font-weight:600;margin:12px 0 4px">当前 config</div>
@@ -3093,6 +3159,44 @@ window.plDetail = async (key) => {
         <div style="margin-top:6px">${Object.entries(behaviors).map(([b, d]) => `<div class="d" style="font-size:12px"><b>${esc(b)}</b>：${esc(d)}</div>`).join('')}</div>
       </details>`,
   });
+  const refBtn = $('#pl-d-refresh-models');
+  if (refBtn) {
+    refBtn.onclick = async () => {
+      refBtn.disabled = true;
+      try {
+        invalidateAvailableModels();
+        await loadAvailableModels(true);
+        await refreshPlugins();
+        toastQuick('已刷新上游与插件模型目录', true);
+      } catch (e) { toast(e.message, '刷新失败'); }
+      finally { refBtn.disabled = false; }
+    };
+  }
+  const chkBtn = $('#pl-d-checkin');
+  if (chkBtn && checkinRoute) {
+    chkBtn.onclick = async () => {
+      chkBtn.disabled = true;
+      try {
+        const cr = await api(`${checkinRoute.path}?region=cn`, {method:'POST'});
+        toastQuick(cr.message || (cr.alreadyCheckedIn ? '今日已签到' : '签到成功'), true, 3500);
+      } catch (e) { toast(e.message, '签到失败'); }
+      finally { chkBtn.disabled = false; }
+    };
+  }
+  if (usageRoute) {
+    api(`${usageRoute.path}?region=cn`).then(u => {
+      const box = $('#pl-d-provider-status');
+      if (!box) return;
+      const acct = u?.accountName || u?.account?.name || u?.account?.nickname || u?.accountId || u?.account?.uid || ((u?.status === 'signed-in' || u?.signedIn) ? '已登录' : '未检测到本地登录态');
+      const rawTotal = u?.credits?.total ?? u?.credits?.totalRemaining;
+      const cred = rawTotal !== undefined ? ` · 剩余积分 ${Number(rawTotal).toFixed(2)}` : '';
+      box.textContent = `当前账号：${acct}${cred} · 可用模型 ${models.length} 个（可在对话左下角模型选择器直接选用）`;
+    }).catch(e => {
+      const box = $('#pl-d-provider-status');
+      if (box) box.textContent = `账号状态读取失败：${e.message}`;
+    });
+  }
+  await pm;
 };
 window.plEdit = async (key) => {
   const p = PLUGINS.find(x => x.key === key);
@@ -3101,6 +3205,7 @@ window.plEdit = async (key) => {
   const origJs = detail.index_js || '';
   const pubCfg = {...(p.config || {})};
   delete pubCfg._dsh_kind; delete pubCfg._dsh_tools; delete pubCfg._dsh_hooks; delete pubCfg._dsh_sections; delete pubCfg._mcp_servers;
+  delete pubCfg._dsh_models; delete pubCfg._dsh_web_routes; delete pubCfg._dsh_search_providers; delete pubCfg._dsh_commands;
   const r = await modal({
     title:'修改插件（支持实时改 config 与 Cordis 源码）', confirmText:'保存并校验', cancelText:'取消', width:'680px',
     collect: {name:'#pl-e-name', description:'#pl-e-desc', mechanism:'#pl-e-mech', cfg:'#pl-e-cfg', index_js:'#pl-e-js'},
@@ -3132,6 +3237,7 @@ window.plEdit = async (key) => {
 
   try {
     const res = await api(`/plugins/${encodeURIComponent(key)}`, {method:'PUT', headers:{'content-type':'application/json'}, body: JSON.stringify(payload)});
+    invalidateAvailableModels();
     await refreshPlugins();
     if (payload.index_js) {
       toastQuick(`源码校验通过并已热重载${(res.dsh_tools||[]).length ? '（工具: ' + res.dsh_tools.join(', ') + '）' : ''}`, true);
@@ -3233,14 +3339,10 @@ window.plImportDshOne = async (idx, overwrite, btn) => {
       body: JSON.stringify({target: b.package_name || b.dir, overwrite: Boolean(overwrite)}),
     });
     btn.textContent = '✓ 已导入';
-    const info = res.install_info || {};
-    const extra = [
-      info.dsh_tools?.length ? `发现工具: ${info.dsh_tools.join(', ')}` : '',
-      info.mcp_servers?.length ? `已接入 MCP: ${info.mcp_servers.join(', ')}` : '',
-      info.dep_warning ? `依赖提示: ${info.dep_warning}` : '',
-    ].filter(Boolean).join('；');
+    const extra = plSummaryExtra(res.install_info);
     const mb = $('#dsh-imp-msg');
     if (mb) mb.innerHTML = msg(true, `已导入「${res.name}」（key: ${res.key}）${extra ? ' — ' + extra : ''}`);
+    invalidateAvailableModels();
     await refreshPlugins();
   } catch (e) {
     btn.disabled = false; btn.textContent = oldTxt;
@@ -3362,6 +3464,7 @@ window.plCreateCordisModal = async () => {
     const tools = created.dsh_tools || [];
     const hooks = created.dsh_hooks || [];
     toastQuick(`插件「${created.name}」创建成功${tools.length ? '（工具: ' + tools.join(', ') + '）' : hooks.length ? '（钩子: ' + hooks.join(', ') + '）' : ''}`, true, 4000);
+    invalidateAvailableModels();
     await refreshPlugins();
   } catch (e) { toast(e.message, '创建失败'); }
 };
@@ -3408,6 +3511,7 @@ window.plInstall = async () => {
       body: JSON.stringify({key, name:r.name, description:r.desc, extension_point:'HostPlugin',
         config: r.beh ? {behavior: r.beh} : {}, source, source_url:url})});
     if (box) box.innerHTML = msg(true, `已安装插件 ${key}`);
+    invalidateAvailableModels();
     await refreshPlugins();
   } catch (e) { if (box) box.innerHTML = msg(false, e.message); }
 };
@@ -3419,10 +3523,9 @@ window.plInstallRemote = async () => {
   try {
     const r = await api('/plugins/install-remote', {method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({spec})});
-    const info = r.install_info || {};
-    const extra = info.dsh_tools?.length ? `（工具: ${info.dsh_tools.join(', ')}）`
-      : info.mcp_servers?.length ? `（MCP: ${info.mcp_servers.join(', ')}）` : '';
-    if (box) box.innerHTML = msg(true, `已远程安装「${r.name}」key=${r.key}${extra}`);
+    const extra = plSummaryExtra(r.install_info);
+    if (box) box.innerHTML = msg(true, `已远程安装「${r.name}」key=${r.key}${extra ? '（' + extra + '）' : ''}`);
+    invalidateAvailableModels();
     await refreshPlugins();
   } catch (e) { if (box) box.innerHTML = msg(false, e.message); }
 };
@@ -3437,12 +3540,11 @@ window.plInstallUpload = async () => {
     const resp = await fetch('/plugins/install-upload', {method:'POST', body: fd});
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(body.detail || resp.statusText);
-    const info = body.install_info || {};
-    const extra = info.dsh_tools?.length ? `（工具: ${info.dsh_tools.join(', ')}）`
-      : info.mcp_servers?.length ? `（MCP: ${info.mcp_servers.join(', ')}）` : '';
-    if (box) box.innerHTML = msg(true, `已上传安装「${body.name}」key=${body.key}${extra}`);
+    const extra = plSummaryExtra(body.install_info);
+    if (box) box.innerHTML = msg(true, `已上传安装「${body.name}」key=${body.key}${extra ? '（' + extra + '）' : ''}`);
     $('#pl-upload-file').value = '';
     if ($('#pl-upload-name')) $('#pl-upload-name').textContent = '未选择 .tgz / .zip 文件';
+    invalidateAvailableModels();
     await refreshPlugins();
   } catch (e) { if (box) box.innerHTML = msg(false, e.message); }
 };
@@ -3454,9 +3556,9 @@ window.plInstallLocal = async () => {
   try {
     const r = await api('/plugins/install-local', {method:'POST', headers:{'content-type':'application/json'},
       body: JSON.stringify({directory})});
-    const info = r.install_info || {};
-    const extra = info.dsh_tools?.length ? `（工具: ${info.dsh_tools.join(', ')}）` : '';
-    if (box) box.innerHTML = msg(true, `已从本地目录安装「${r.name || r.key}」${extra}`);
+    const extra = plSummaryExtra(r.install_info);
+    if (box) box.innerHTML = msg(true, `已从本地目录安装「${r.name || r.key}」${extra ? '（' + extra + '）' : ''}`);
+    invalidateAvailableModels();
     await refreshPlugins();
   } catch (e) { if (box) box.innerHTML = msg(false, e.message); }
 };

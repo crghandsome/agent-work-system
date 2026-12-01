@@ -469,6 +469,25 @@ def wants_plugin_design(text: str) -> bool:
     return any(verb in t for verb in PLUGIN_DESIGN_INTENT)
 
 
+def _try_execute_dsh_slash_command(user_text: str, session_id: str) -> dict | None:
+    """若用户输入以 `/<cmd>` 开头且匹配已挂载 DSH 插件注册的命令，直接执行并返回结果。"""
+    raw = (user_text or "").strip()
+    if not raw.startswith("/") or len(raw) < 2:
+        return None
+    parts = raw[1:].split(None, 1)
+    cmd_name = parts[0].lower()
+    cmd_args = parts[1].strip() if len(parts) > 1 else ""
+    try:
+        from . import plugin_runtime_client
+
+        cmds = plugin_runtime_client.list_commands()
+        if not any((c.get("name") or "").lower() == cmd_name for c in cmds):
+            return None
+        return plugin_runtime_client.execute_command(cmd_name, cmd_args, session_id)
+    except Exception:
+        return None
+
+
 def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
                 message_id: str = "", cancel_event=None, event_sink=None, model: str = ""):
     """主 Agent 流式对话（队列驱动 + 可中断）。
@@ -481,7 +500,7 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
     - 事件: status|delegation|reasoning|content|done|canceled
     """
     from ..providers.llm import GatewayUnavailableError, stream_llm
-    from .model_gateway import resolve_model_endpoint
+    from .model_gateway import is_plugin_model, resolve_model_endpoint
 
     trace_id = session.trace_id or a2a_service.new_trace_id()
 
@@ -492,6 +511,19 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
         return bool(cancel_event and cancel_event.is_set())
 
     yield sse({"type": "status", "stage": "thinking", "trace_id": trace_id, "message_id": message_id})
+
+    cmd_res = _try_execute_dsh_slash_command(user_text, session.id)
+    if cmd_res is not None:
+        reply_txt = str(cmd_res.get("text") or "（命令执行完成）")
+        yield sse({"type": "content", "delta": reply_txt})
+        _append(db, session, user_text, reply_txt, [], trace_id, "")
+        audit(db, "orchestrator.command", target=f"orch:{session.id}",
+              detail={"plugin_key": cmd_res.get("plugin_key", ""), "ok": bool(cmd_res.get("ok"))})
+        db.commit()
+        yield sse({"type": "done", "reply": reply_txt, "reasoning": "",
+                   "delegations": [], "sub_events": [], "files": [],
+                   "trace_id": trace_id, "title": session.title, "message_id": message_id})
+        return
 
     # ── 通用委托决策：主 Agent 的 LLM 结合自身 MCP 工具与候选 Agent/团队统筹路由
     #    替代写死的意图判断；执行层统一走 A2A（_execute_delegation）──
@@ -661,8 +693,12 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
     stream_ok = False
     s = get_settings()
     requested = (model or "").strip() or s.anthropic_model
-    chain = [requested] + [m for m in _CATALOG if m != requested and _CATALOG[m] == "openai"]
+    explicit_plugin = is_plugin_model(requested)
+    chain = [requested] if explicit_plugin else (
+        [requested] + [m for m in _CATALOG if m != requested and _CATALOG[m] == "openai"]
+    )
     broken_hosts: set[str] = set()
+    plugin_err: Exception | None = None
     for mid in chain:
         if canceled():
             break
@@ -687,10 +723,12 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
                     yield sse({"type": "content", "delta": text})
             stream_ok = True
             break
-        except GatewayUnavailableError:
+        except GatewayUnavailableError as exc:
             broken_hosts.add(base_url)
+            plugin_err = exc
             continue
-        except Exception:
+        except Exception as exc:
+            plugin_err = exc
             continue
 
     if canceled():
@@ -698,7 +736,11 @@ def chat_stream(db: Session, session: OrchestratorSession, user_text: str,
         return
 
     if not stream_ok:
-        fallback = "模型服务当前不可用（网关返回错误或限流）。你的问题我已收到，请稍后重试；若问题与知识库相关，可以直接在「知识库」页检索。"
+        fallback = (
+            f"DSH 插件模型「{requested}」调用失败：{plugin_err}"
+            if explicit_plugin and plugin_err
+            else "模型服务当前不可用（网关返回错误或限流）。你的问题我已收到，请稍后重试；若问题与知识库相关，可以直接在「知识库」页检索。"
+        )
         yield sse({"type": "content", "delta": fallback})
         content_full.append(fallback)
 
@@ -753,6 +795,14 @@ def chat(db: Session, session: OrchestratorSession, user_text: str, model: str =
 
     trace_id = session.trace_id or a2a_service.new_trace_id()
     session.trace_id = trace_id
+
+    cmd_res = _try_execute_dsh_slash_command(user_text, session.id)
+    if cmd_res is not None:
+        reply_txt = str(cmd_res.get("text") or "（命令执行完成）")
+        _append(db, session, user_text, reply_txt, [], trace_id, "")
+        audit(db, "orchestrator.command", target=f"orch:{session.id}",
+              detail={"plugin_key": cmd_res.get("plugin_key", ""), "ok": bool(cmd_res.get("ok"))})
+        return {"reply": reply_txt, "delegations": [], "trace_id": trace_id, "reasoning": "", "files": []}
 
     # 通用委托决策：主 Agent 的 LLM 结合自身 MCP 工具与候选 Agent/团队统筹路由（统一走 A2A）
     mcp_servers = _enabled_mcp_servers(db)

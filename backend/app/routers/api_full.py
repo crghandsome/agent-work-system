@@ -5,7 +5,7 @@ import json
 import os
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -254,11 +254,11 @@ class DialogReplyIn(BaseModel):
 
 
 @router.get("/models")
-def get_available_models():
-    """返回已配置的可用 LLM 模型列表（供前端智能对话与 Playground 切换模型）。"""
+def get_available_models(refresh: bool = False):
+    """返回已配置的可用 LLM 模型列表（含 DSH Model Provider 插件注册的模型）。"""
     from ..services.model_gateway import list_available_models
 
-    return {"models": list_available_models()}
+    return {"models": list_available_models(force_refresh=refresh)}
 
 
 class DialogOut(BaseModel):
@@ -573,12 +573,124 @@ async def plugin_install_upload(
 
 @router.get("/plugins/managed")
 def plugins_managed(db: Session = Depends(get_db)):
-    """插件管理列表（含简介、来源、启停、可编辑标记）。"""
-    from ..services import asset_sync
+    """插件管理列表（含简介、来源、启停、可编辑标记及实时 DSH 宿主能力状态）。"""
+    from ..services import asset_sync, plugin_runtime_client
     from ..services.plugin_service import to_dict
 
     asset_sync.sync_plugins(db)
-    return [to_dict(p) for p in db.query(Plugin).order_by(Plugin.builtin.desc(), Plugin.key).all()]
+    items = [to_dict(p) for p in db.query(Plugin).order_by(Plugin.builtin.desc(), Plugin.key).all()]
+    try:
+        g_caps = plugin_runtime_client.get_global_capabilities()
+        states = g_caps.get("plugin_states") or {}
+        for item in items:
+            st = states.get(item["key"])
+            if not st:
+                continue
+            item["runtime_status"] = st.get("status", "")
+            item["runtime_error"] = st.get("error", "")
+            if st.get("dsh_models") is not None:
+                item["dsh_models"] = st["dsh_models"]
+            if st.get("dsh_web_routes") is not None:
+                item["dsh_web_routes"] = st["dsh_web_routes"]
+            if st.get("dsh_search_providers") is not None:
+                item["dsh_search_providers"] = st["dsh_search_providers"]
+            if st.get("dsh_commands") is not None:
+                item["dsh_commands"] = st["dsh_commands"]
+            if st.get("dsh_tools"):
+                item["dsh_tools"] = st["dsh_tools"]
+            if st.get("dsh_hooks"):
+                item["dsh_hooks"] = st["dsh_hooks"]
+            if st.get("dsh_sections"):
+                item["dsh_sections"] = st["dsh_sections"]
+    except Exception:
+        pass
+    return items
+
+
+@router.get("/plugins/runtime/capabilities")
+def plugin_runtime_capabilities():
+    """获取全局 DSH 宿主挂载的全部模型、斜杠命令、联网搜索、HTTP 路由与插件运行时状态。"""
+    from ..services import plugin_runtime_client
+
+    try:
+        return plugin_runtime_client.get_global_capabilities()
+    except Exception as exc:
+        raise HTTPException(503, f"plugin-runtime 不可用: {exc}")
+
+
+class RuntimeReconcileIn(BaseModel):
+    force: bool = False
+
+
+@router.post("/plugins/runtime/reconcile")
+def plugin_runtime_reconcile(body: RuntimeReconcileIn | None = None):
+    """强制重新扫描并挂载所有启用的 DSH 插件，同时刷新模型目录缓存。"""
+    from ..services import model_gateway, plugin_runtime_client
+
+    try:
+        caps = plugin_runtime_client.reconcile_global(force=bool(body and body.force))
+        model_gateway.invalidate_models_cache()
+        return caps
+    except Exception as exc:
+        raise HTTPException(503, f"plugin-runtime 不可用: {exc}")
+
+
+@router.get("/plugins/commands")
+def plugin_commands_list():
+    """列出已启用的 DSH 插件注册的全部交互式斜杠命令（ctx.commands）。"""
+    from ..services import plugin_runtime_client
+
+    try:
+        return {"commands": plugin_runtime_client.list_commands()}
+    except Exception as exc:
+        raise HTTPException(503, f"plugin-runtime 不可用: {exc}")
+
+
+class CommandExecuteIn(BaseModel):
+    name: str
+    raw_input: str = ""
+    session_id: str = ""
+
+
+@router.post("/plugins/commands/execute")
+def plugin_commands_execute(body: CommandExecuteIn):
+    """执行已注册的 DSH 插件斜杠命令。"""
+    from ..services import plugin_runtime_client
+
+    try:
+        return plugin_runtime_client.execute_command(body.name, body.raw_input, body.session_id)
+    except Exception as exc:
+        raise HTTPException(500, f"命令执行失败: {exc}")
+
+
+@router.get("/plugins/dsh-settings")
+def plugin_dsh_settings_list():
+    """查看 DSH 插件运行时配置命名空间（含 volatile 实时状态）。"""
+    from ..services import plugin_runtime_client
+
+    try:
+        return {"namespaces": plugin_runtime_client.get_plugin_settings()}
+    except Exception as exc:
+        raise HTTPException(503, f"plugin-runtime 不可用: {exc}")
+
+
+class DshSettingsMutateIn(BaseModel):
+    ns: str
+    ops: list[dict]
+    expected_revision: int | None = None
+
+
+@router.post("/plugins/dsh-settings/mutate")
+def plugin_dsh_settings_mutate(body: DshSettingsMutateIn):
+    """热修改 DSH 插件的 volatile 配置并触发 loader/volatile-update 事件。"""
+    from ..services import model_gateway, plugin_runtime_client
+
+    try:
+        res = plugin_runtime_client.mutate_plugin_settings(body.ns, body.ops, body.expected_revision)
+        model_gateway.invalidate_models_cache()
+        return res
+    except Exception as exc:
+        raise HTTPException(422, f"更新 DSH 插件设置失败: {exc}")
 
 
 class PluginToggleIn(BaseModel):
@@ -675,13 +787,33 @@ def plugin_download_tgz(key: str, db: Session = Depends(get_db)):
 
 @router.get("/plugins/{key}/icon")
 def plugin_icon(key: str):
-    """返回插件目录导出的 SVG/PNG 图标。"""
+    """返回插件目录导出的 SVG/PNG 图标（兼容原生 DSH package.json icon 字段）。"""
+    import json
     from ..services.artifact_store import plugin_dir
 
     d = plugin_dir(key)
-    for rel, mime in (("icon.svg", "image/svg+xml"), ("icon.png", "image/png"), ("icons/icon.png", "image/png")):
-        f = d / rel
-        if f.is_file():
+    cands = ["icon.svg", "icon.png", "icons/icon.png", f"icons/{key}-128.png"]
+    pkg_file = d / "package.json"
+    if pkg_file.is_file():
+        try:
+            pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+            if isinstance(pkg.get("icon"), str) and pkg["icon"].strip():
+                cands.insert(0, pkg["icon"].strip())
+            exp_icon = (pkg.get("exports") or {}).get("./icon")
+            if isinstance(exp_icon, str) and exp_icon.strip():
+                cands.insert(0, exp_icon.strip())
+        except Exception:
+            pass
+    base = str(d.resolve())
+    for rel in cands:
+        try:
+            f = (d / rel).resolve()
+        except Exception:
+            continue
+        if str(f).startswith(base) and f.is_file():
+            mime = "image/svg+xml" if f.suffix.lower() == ".svg" else (
+                "image/webp" if f.suffix.lower() == ".webp" else "image/png"
+            )
             return Response(content=f.read_bytes(), media_type=mime)
     raise HTTPException(404, "插件无图标文件")
 
@@ -721,6 +853,44 @@ def plugin_uninstall(key: str, db: Session = Depends(get_db)):
         raise HTTPException(404, f"插件 '{key}' 不存在")
     asset_sync.mark_synced("plugins", db, item_key=key)
     return {"ok": True, "key": key}
+
+
+@router.api_route("/plugins/{key}/{subpath:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def plugin_webserver_proxy(key: str, subpath: str, request: Request):
+    """把发往 /plugins/<key>/<subpath> 的请求代理给 DSH 插件通过 ctx.webServer.register 注册的 HTTP 路由。"""
+    from ..services import plugin_runtime_client
+
+    raw_body = await request.body()
+    try:
+        status, hdrs, content = plugin_runtime_client.proxy_webserver(
+            request.method,
+            f"/plugins/{key}/{subpath}",
+            query=request.url.query,
+            headers=dict(request.headers),
+            body=raw_body,
+        )
+    except Exception as exc:
+        raise HTTPException(502, f"DSH 插件 HTTP 路由代理失败: {exc}")
+    return Response(content=content, status_code=status, headers=hdrs)
+
+
+@router.api_route("/dsh-web/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def plugin_webserver_root_proxy(full_path: str, request: Request):
+    """通用转发 DSH 插件注册的任意前缀 HTTP 路由（ctx.webServer.register）。"""
+    from ..services import plugin_runtime_client
+
+    raw_body = await request.body()
+    try:
+        status, hdrs, content = plugin_runtime_client.proxy_webserver(
+            request.method,
+            f"/{full_path}",
+            query=request.url.query,
+            headers=dict(request.headers),
+            body=raw_body,
+        )
+    except Exception as exc:
+        raise HTTPException(502, f"DSH 插件 HTTP 路由代理失败: {exc}")
+    return Response(content=content, status_code=status, headers=hdrs)
 
 
 # ══ Agent：工作流/评测集/Fork/Playground ══

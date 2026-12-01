@@ -64,7 +64,8 @@ services:
     volumes:
       - ./plugins:/srv/data/artifacts/plugins
       - artifacts_data:/srv/data/artifacts/plugin-storage
-      - ${DSH_HOME:-E:/DevCache/dsh}:/dsh-home:ro
+      - ${DSH_HOME:-E:/DevCache/dsh}:/dsh-home
+      - ${WORKBUDDY_HOME:-C:/Users/28769/.workbuddy}:/root/.workbuddy:ro
       - ./dsh-exports:/srv/app/dsh-exports:ro
     healthcheck:
       test: ["CMD-SHELL", "node -e \"require('http').get('http://127.0.0.1:8095/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))\""]
