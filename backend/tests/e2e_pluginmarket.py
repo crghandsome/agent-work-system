@@ -41,9 +41,9 @@ assert r.json()["config"] == {"x": 1}
 print("✓ 用户插件可修改")
 
 # 6. 内置插件也可修改（删除用用户插件验证，避免破坏内置数据）
-r = c.put("/plugins/memory_simple", json={"description": "临时改动的简介"})
+r = c.put("/plugins/memory_short_term", json={"description": "临时改动的简介"})
 assert r.status_code == 200, r.status_code
-c.put("/plugins/memory_simple", json={"description": "短期会话记忆插件：按用户与会话隔离保存记忆条目，供 Agent 在对话中回忆历史上下文。"})
+c.put("/plugins/memory_short_term", json={"description": "全量短期记忆插件：100%无损持久化当前会话历史轮次，维护「页码/章节」两级主题索引目录并自动防旧方案污染，支持按主题或混合检索无损召回原文。"})
 print("✓ 内置插件也可修改")
 
 # 7. GitHub 来源安装

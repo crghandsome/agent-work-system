@@ -163,7 +163,10 @@ def run_internal_task(db: Session, task: A2ATask, on_event=None, model: str = ""
         "model": model,
     })
     try:
-        run = run_service.run_agent(db, agent, task.message, use_rag=True, on_event=sub_emit, model=model)
+        run = run_service.run_agent(
+            db, agent, task.message, use_rag=True, on_event=sub_emit, model=model,
+            session_id=(task.trace_id or task.id),
+        )
     finally:
         _ACTIVE_A2A_CTX.reset(ctx_token)
     task.run_id = run.id

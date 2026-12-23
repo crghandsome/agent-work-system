@@ -8,10 +8,11 @@ from fastapi import FastAPI
 from .config import get_settings
 from .db import get_session_factory, init_db
 from .models import Plugin, Agent
-from .plugins.builtin import ContextCompressorPlugin, IntentPlugin, MemoryPlugin
-from .services import rag_service, skill_designer_service, plugin_service, plugin_designer_service, agent_store
+from .plugins.builtin import ContextCompressorPlugin, IntentPlugin, LongTermMemoryPlugin, ShortTermMemoryPlugin, ZoneDCompressorPlugin
+from .services import rag_service, skill_designer_service, plugin_service, plugin_designer_service, agent_store, ltm_neo4j_store
 from .routers.api import router as api_router
 from .routers.api_full import router as full_router
+from .routers.ltm_api import router as ltm_router
 from .version import VERSION
 
 
@@ -40,22 +41,26 @@ def _rebuild_skills_from_disk(session) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    # 注册内置插件（幂等）并清理已下线的冗余分块插件 chunking_fixed
+    # 注册内置插件（幂等）并清理已下线的旧插件（chunking_fixed / memory_simple / memory_semantic）
     session = get_session_factory()()
     try:
-        session.query(Plugin).filter(Plugin.key == "chunking_fixed").delete()
-        for p in (MemoryPlugin(), IntentPlugin(), ContextCompressorPlugin()):
+        session.query(Plugin).filter(
+            Plugin.key.in_(["chunking_fixed", "memory_simple", "memory_semantic"])
+        ).delete(synchronize_session=False)
+        for p in (ShortTermMemoryPlugin(), LongTermMemoryPlugin(), IntentPlugin(), ContextCompressorPlugin(), ZoneDCompressorPlugin()):
             exists = session.query(Plugin).filter(Plugin.key == p.key).first()
             if not exists:
                 session.add(
                     Plugin(
                         id=f"plugin_{p.key}",
                         key=p.key,
-                        name=p.key,
+                        name=getattr(p, "display_name", "") or p.key,
                         extension_point=p.extension_point,
                         slot_semantics=p.slot_semantics,
+                        config=dict(getattr(p, "default_config", {}) or {}),
                         config_schema=p.config_schema,
                         builtin=True,
+                        source="builtin",
                     )
                 )
         # 预置内置合规审核与隐私脱敏插件（配置驱动 content_filter，支持四阶段钩子）
@@ -104,14 +109,21 @@ async def lifespan(app: FastAPI):
         _rebuild_skills_from_disk(session)
         agent_store.rebuild_agents_from_disk(session)
         # MCP 文件优先：先从 mcp/ 目录重建 DB 索引，再恢复工具注册
-        from .services import mcp_service
+        from .services import local_tool_service, mcp_service
         mcp_service.rebuild_index_from_disk(session)
         mcp_service.register_all_enabled(session)
+        local_tool_service.ensure_seed_local_tools()
         # 内置设计 Agent 必须在磁盘重建之后 ensure（否则旧 agent.json 会覆盖 prompt 迁移）
         skill_designer_service.ensure_designer(session)
         plugin_designer_service.ensure_designer(session)
-        # DB 中已有的 Agent 写回目录（文件优先：agents/ 目录与 DB 保持一致）
+        # 迁移存量 Agent 中已下线的旧记忆插件引用 -> memory_short_term，并回写目录
+        legacy_mem_keys = {"memory_simple", "memory_semantic"}
         for _a in session.query(Agent).all():
+            pk = _a.plugin_keys
+            if isinstance(pk, dict) and any(v in legacy_mem_keys for v in pk.values()):
+                _a.plugin_keys = {s: ("memory_short_term" if v in legacy_mem_keys else v) for s, v in pk.items()}
+            elif isinstance(pk, list) and any(v in legacy_mem_keys for v in pk):
+                _a.plugin_keys = ["memory_short_term" if v in legacy_mem_keys else v for v in pk]
             agent_store.save_agent_dir(_a)
         session.commit()
         # 记录三向同步初始基线快照（后续运行时实时检测磁盘与数据库双向变化）
@@ -126,13 +138,43 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             # 模型服务不可用时降级：不阻断启动
             print(f"[startup] vector reindex skipped: {exc}")
+        # 初始化 Neo4j 长期记忆本体图谱约束与索引（不阻断启动）
+        try:
+            if ltm_neo4j_store.is_available():
+                res = ltm_neo4j_store.ensure_schema_and_indexes()
+                print(f"[startup] neo4j LTM schema & indexes ready (dim={res.get('embedding_dim')})")
+            else:
+                print("[startup] neo4j LTM not yet available, skipped init")
+        except Exception as exc:
+            print(f"[startup] neo4j LTM init skipped: {exc}")
+        # 启动 P2 定时任务后台守护调度线程
+        try:
+            from .services import p2_tools_service
+            p2_tools_service.start_scheduler_daemon()
+        except Exception as exc:
+            print(f"[startup] scheduler daemon skipped: {exc}")
     finally:
         session.close()
     yield
 
 
 app = FastAPI(title="Agent Work System", version=VERSION, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def block_sandbox_ingress(request, call_next):
+    """安全防线：拒绝来自 code-sandbox 容器的主动入站请求，确保仅允许 api → code-sandbox 单向调用。"""
+    from fastapi.responses import JSONResponse
+    from .services import sandbox_client
+
+    client_host = request.client.host if request.client else ""
+    if client_host and client_host in sandbox_client.get_sandbox_ips():
+        return JSONResponse(status_code=403, content={"detail": "Forbidden: sandbox ingress blocked"})
+    return await call_next(request)
+
+
 # 先注册 full_router：其静态路由（如 /skills/categories）需优先于 api.py 的 /skills/{name}
+app.include_router(ltm_router)
 app.include_router(full_router)
 app.include_router(api_router)
 
@@ -146,13 +188,30 @@ def console():
     return HTMLResponse(html.read_text(encoding="utf-8"))
 
 
+@app.get("/static/ontology3d.js")
+def ontology3d_js():
+    """3D 本体记忆图谱可视化脚本。"""
+    from pathlib import Path
+    from fastapi.responses import Response
+    js = Path(__file__).resolve().parent.parent / "web" / "ontology3d.js"
+    return Response(
+        content=js.read_text(encoding="utf-8"),
+        media_type="application/javascript; charset=utf-8",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
 @app.get("/health")
 def health():
+    from .services import sandbox_client
+
     s = get_settings()
+    sb = sandbox_client.health(timeout=1.0) if s.sandbox_enabled else {"ok": False, "reason": "disabled"}
     return {
         "status": "ok",
         "version": VERSION,
         "llm": "anthropic-compat" if s.anthropic_auth_token else "mock",
         "embedding": s.embedding_provider,
         "rerank": s.rerank_provider,
+        "sandbox": "ok" if sb.get("ok") else sb.get("reason", "unavailable"),
     }

@@ -15,7 +15,9 @@ def run_eval(db: Session, agent: Agent, eval_set: list[dict]) -> EvalRun:
     """
     results = []
     for case in eval_set:
-        run = run_service.run_agent(db, agent, case.get("input", ""), use_rag=True)
+        run = run_service.run_agent(
+            db, agent, case.get("input", ""), use_rag=True, session_id=f"eval_{new_id('ev')}",
+        )
         expected_any = case.get("contains_any") or []
         output = run.output_text or ""
         ok = (run.status == "succeeded") and (not expected_any or any(kw in output for kw in expected_any))
@@ -72,6 +74,7 @@ def run_playground(
     on_event=None,
     history: list[dict] | None = None,
     model: str = "",
+    session_id: str = "",
 ) -> AgentRun:
     """Playground：所有 Agent 统一走 ReAct 工作循环。
 
@@ -79,4 +82,7 @@ def run_playground(
     导致任何输入（哪怕是"你是谁"）都被当成设计需求强制执行。已取消：
     它们现在和其它 Agent 一样走普通 ReAct 循环，能正常对话、也能自主调工具设计制品。
     """
-    return run_service.run_agent(db, agent, input_text, use_rag=True, on_event=on_event, history=history, model=model)
+    return run_service.run_agent(
+        db, agent, input_text, use_rag=True, on_event=on_event,
+        history=history, model=model, session_id=session_id,
+    )

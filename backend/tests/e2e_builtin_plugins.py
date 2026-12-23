@@ -1,5 +1,5 @@
-"""验证重构后的 4 个内置插件真正起作用：
-1. memory_simple: 跨轮持久化落盘 + 按查询相关度/新鲜度召回（after_run → 下一轮 apply）
+"""验证重构后的内置插件真正起作用：
+1. memory_short_term: 全量无损持久化 + 热历史恢复 + 达水位主题切分 + 索引目录注入 + 工具无损召回
 2. intent_keyword: 短句闲聊跳过 RAG（skip_rag=True）、检索意图扩大召回（rag_top_k=8）+ 注入策略指引
 3. compress_truncate: 片段去重 + 按查询词优先提取高相关句子 + 总预算控制
 4. chunking_fixed: 按可配置 chunk_size/overlap 在句末安全切分
@@ -20,7 +20,7 @@ sys.modules["builtin_plugins"] = bp
 sp.loader.exec_module(bp)
 
 PluginContext = bp.PluginContext
-MemoryPlugin = bp.MemoryPlugin
+ShortTermMemoryPlugin = bp.ShortTermMemoryPlugin
 IntentPlugin = bp.IntentPlugin
 ContextCompressorPlugin = bp.ContextCompressorPlugin
 ChunkingPlugin = bp.ChunkingPlugin
@@ -28,26 +28,65 @@ ChunkingPlugin = bp.ChunkingPlugin
 
 def test_memory_plugin():
     tmp = Path(tempfile.mkdtemp(prefix="aws_mem_test_"))
+    prev_artifacts = os.environ.get("AWS_ARTIFACTS_DIR")
+    prev_storage = os.environ.get("AWS_PLUGIN_STORAGE_DIR")
+    prev_emb = os.environ.get("AWS_EMBEDDING_PROVIDER")
+    prev_rr = os.environ.get("AWS_RERANK_PROVIDER")
     try:
         os.environ["AWS_ARTIFACTS_DIR"] = str(tmp)
-        mem = MemoryPlugin()
+        os.environ.pop("AWS_PLUGIN_STORAGE_DIR", None)
+        os.environ["AWS_EMBEDDING_PROVIDER"] = "hashing"
+        os.environ["AWS_RERANK_PROVIDER"] = "hashing"
+        mem = ShortTermMemoryPlugin()
+        cfg = {"high_watermark_turns": 2, "min_hot_turns": 1, "llm_segment": False}
 
-        # 第 1 轮：无历史记忆
+        # 第 1 轮：无历史记忆 → 对话后全量无损落盘
         ctx1 = PluginContext(session_key="sales-bot:loop", user_input="请记住，我的代号是北极星，以后汇报请用表格形式。")
-        r1 = mem.apply(ctx1, {"max_items": 5})
-        assert r1["recalled"] == 0
-        # 回答完成后触发 after_run 持久化
-        saved = mem.after_run(ctx1, "好的，已记住你的代号是北极星，后续汇报都会采用表格。", {"max_stored": 20})
-        assert saved["saved"] >= 1
-        assert (tmp / "memory" / "sales-bot.json").exists(), "记忆文件未落盘"
+        r1 = mem.apply(ctx1, cfg)
+        assert r1["total_turns"] == 0
+        saved1 = mem.after_run(ctx1, "好的，已记住你的代号是北极星，后续汇报都会采用表格。", cfg)
+        assert saved1["saved"] == 1 and saved1["turn_seq"] == 1
+        stm_dir = tmp / "plugin-storage" / "sales-bot" / "memory_short_term"
+        assert (stm_dir / "turns_loop.json").exists(), "轮次原文文件未落盘"
+        assert (stm_dir / "idx_loop.json").exists(), "索引目录文件未落盘"
 
-        # 第 2 轮（全新 PluginContext，模拟跨轮/重启后）：应能召回「北极星」事实
-        ctx2 = PluginContext(session_key="sales-bot:loop", user_input="还记得我的代号是什么吗？")
-        r2 = mem.apply(ctx2, {"max_items": 5})
-        assert r2["recalled"] >= 1
-        assert any("北极星" in m for m in ctx2.memory), f"未召回历史事实: {ctx2.memory}"
-        print("✓ [Plugin] memory_simple 跨轮持久化与相关性召回通过:", r2)
+        # 第 2 轮（全新 PluginContext，空 history_input 模拟重启恢复热历史）
+        ctx2 = PluginContext(session_key="sales-bot:loop", user_input="另外再补充一条，周报请在每周五下午提交。")
+        r2 = mem.apply(ctx2, cfg)
+        assert any("北极星" in (m.get("content") or "") for m in (ctx2.hot_history or [])), f"未恢复热历史: {ctx2.hot_history}"
+        saved2 = mem.after_run(ctx2, "收到，已补充每周五下午提交周报。", cfg)
+        assert saved2["compacted"] >= 1 and saved2["topics_count"] >= 1, saved2
+
+        # 第 3 轮：高水位归档后，Zone B 索引目录注入 + 工具无损召回第 1 轮原文
+        ctx3 = PluginContext(session_key="sales-bot:loop", user_input="还记得我的代号是什么吗？")
+        r3 = mem.apply(ctx3, cfg)
+        assert r3["zone_b_injected"] and "### 会话短期记忆目录" in ctx3.injected_system, ctx3.injected_system
+        assert len(ctx3.hot_history or []) == 2, f"Zone C 热窗口未按水位裁剪: {ctx3.hot_history}"
+        recalled = mem.execute_tool(
+            "recall_short_term_memory",
+            {"query": "代号 北极星"},
+            session_key="sales-bot:loop",
+            config=cfg,
+        )
+        assert "北极星" in recalled, f"工具召回未包含原文细节: {recalled}"
+        print("✓ [Plugin] memory_short_term 全量落盘、水位归档与工具召回通过:", saved2, r3)
     finally:
+        if prev_artifacts is None:
+            os.environ.pop("AWS_ARTIFACTS_DIR", None)
+        else:
+            os.environ["AWS_ARTIFACTS_DIR"] = prev_artifacts
+        if prev_storage is None:
+            os.environ.pop("AWS_PLUGIN_STORAGE_DIR", None)
+        else:
+            os.environ["AWS_PLUGIN_STORAGE_DIR"] = prev_storage
+        if prev_emb is None:
+            os.environ.pop("AWS_EMBEDDING_PROVIDER", None)
+        else:
+            os.environ["AWS_EMBEDDING_PROVIDER"] = prev_emb
+        if prev_rr is None:
+            os.environ.pop("AWS_RERANK_PROVIDER", None)
+        else:
+            os.environ["AWS_RERANK_PROVIDER"] = prev_rr
         shutil.rmtree(tmp, ignore_errors=True)
 
 

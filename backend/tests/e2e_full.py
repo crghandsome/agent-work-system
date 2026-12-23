@@ -112,7 +112,7 @@ def main() -> int:
         "description": "工作流机器人",
         "system_prompt": "你是知识助手。",
         "skill_keys": [f"zip-skill-{uniq}"],
-        "plugin_keys": {"memory": "memory_simple", "intent": "intent_keyword", "compress": "compress_truncate"},
+        "plugin_keys": {"memory": "memory_short_term", "intent": "intent_keyword", "compress": "compress_truncate"},
         "workflow": {"steps": ["intent", "rag", "compress", "memory", "llm"]},
         "eval_set": [
             {"input": "简单介绍你自己", "contains_any": []},

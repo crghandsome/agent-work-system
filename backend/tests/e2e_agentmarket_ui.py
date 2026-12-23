@@ -66,6 +66,21 @@ with sync_playwright() as p:
 
     # 7. 团队区块（成员勾选 + 自动创建主理）
     assert pg.locator("#tm-leader").count() == 1 and pg.locator("#tm-members").count() == 1
+    layout_box = pg.evaluate("""() => {
+      const mb = document.querySelector('#tm-members');
+      const leader = document.querySelector('#tm-leader');
+      const card = mb.closest('.card');
+      return {
+        mbRect: mb.getBoundingClientRect(),
+        leaderRect: leader.getBoundingClientRect(),
+        cardRect: card.getBoundingClientRect(),
+        mbScrollW: mb.scrollWidth,
+        mbClientW: mb.clientWidth,
+      };
+    }""")
+    assert layout_box["mbRect"]["right"] <= layout_box["cardRect"]["right"] + 0.5, layout_box
+    assert abs(layout_box["mbRect"]["width"] - layout_box["leaderRect"]["width"]) < 4, layout_box
+    assert layout_box["mbScrollW"] <= layout_box["mbClientW"] + 1, layout_box
     # 勾选一个成员 Agent
     pg.locator(".tm-member").first.check()
     checked = pg.locator(".tm-member:checked").count()

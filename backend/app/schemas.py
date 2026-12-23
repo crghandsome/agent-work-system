@@ -59,6 +59,7 @@ class AgentCreate(BaseModel):
     system_prompt: str = ""
     model: str = ""
     skill_keys: list[str] = Field(default_factory=list)
+    tool_keys: list[str] = Field(default_factory=list, description="显式挂载的本地工具名称列表")
     plugins: list[str] = Field(default_factory=list, description="挂载的插件 key 列表（纯 DSH 无槽位模式）")
     plugin_keys: dict[str, str] | list[str] = Field(default_factory=dict, description="兼容字段；传入列表或字典均可")
     plugin_config: dict = Field(default_factory=dict)
@@ -85,6 +86,7 @@ class AgentOut(BaseModel):
     system_prompt: str
     model: str
     skill_keys: list
+    tool_keys: list[str] = Field(default_factory=list)
     plugins: list[str] = Field(default_factory=list)
     plugin_keys: dict
     plugin_config: dict
@@ -112,6 +114,7 @@ class RunCreate(BaseModel):
     use_rag: bool = True
     history: list[dict] = Field(default_factory=list)  # 多轮对话历史 [{role, content}]
     model: str = ""  # 可选：覆盖 Agent 默认模型（Playground 切换模型用）
+    session_id: str = ""  # 可选：Playground/调用方会话ID，用于短期记忆隔离
 
 
 class RunOut(BaseModel):

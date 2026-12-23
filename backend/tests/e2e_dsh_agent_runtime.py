@@ -106,7 +106,7 @@ export function apply(ctx, config) {
 
         plugin_keys = {
             "tool:sig": SYNTH_KEY,
-            "memory": "memory_simple",
+            "memory": "memory_short_term",
             "workflow:pii": "pii_guard",
         }
         warnings = agent_service.validate_assembly(db, skill_keys=[], plugin_keys=plugin_keys)
@@ -120,7 +120,7 @@ export function apply(ctx, config) {
             model="",
             skill_keys=[],
             plugin_keys=plugin_keys,
-            plugin_config={"tool:sig": {"salt": "Z7"}},
+            plugin_config={"tool:sig": {"salt": "Z7"}, "memory": {"high_watermark_turns": 2, "min_hot_turns": 1, "llm_segment": False}},
         )
         db.flush()
 
@@ -129,8 +129,9 @@ export function apply(ctx, config) {
         visible = tool_registry.list_tools_for_agent(db, agent)
         visible_names = {t["name"] for t in visible}
         assert "dsh_calc_signature" in visible_names, f"Missing plugin tool: {visible_names}"
+        assert "recall_short_term_memory" in visible_names, f"Missing STM recall tool: {visible_names}"
         assert "plugin_action" not in visible_names, f"Restricted tool still visible: {visible_names}"
-        print("CHECK 1 OK: list_tools_for_agent exposes dsh_calc_signature and hides plugin_action")
+        print("CHECK 1 OK: list_tools_for_agent exposes dsh_calc_signature & recall_short_term_memory, hides plugin_action")
 
         # 4. 验证 invoke 真正在 Node.js Cordis Sidecar 中执行并继承 agent.plugin_config 覆盖
         out = tool_registry.invoke(db, agent, "dsh_calc_signature", {"text": "hello"})
@@ -148,7 +149,7 @@ export function apply(ctx, config) {
         assert any(t.get("result", {}).get("runtime") == "dsh-cordis-node" for t in bt_traces), bt_traces
         print("CHECK 3 OK: before_tool blocked via ctx.tools.guard in dsh-cordis-node")
 
-        # 6. 验证 _prepare_plugin_context 注入 prompt section + after_llm 脱敏与记忆写入 + 跨轮召回（无重复标题）
+        # 6. 验证 _prepare_plugin_context 注入热历史/索引目录 + after_llm 脱敏与记忆归档 + 无损召回（无重复标题）
         injected_1, _, p_ctx1 = _prepare_plugin_context(db, agent, "请记住我的口令是天枢星")
         assert "【DSH协议印记：ALPHA-9】" in injected_1, injected_1
         al_state, al_traces = run_service.run_lifecycle_hook(
@@ -157,10 +158,24 @@ export function apply(ctx, config) {
         assert "[手机号已脱敏]" in al_state["answer"] and "13912345678" not in al_state["answer"], al_state
         assert any(t.get("result", {}).get("runtime") == "dsh-cordis-node" for t in al_traces), al_traces
 
-        injected_2, _, p_ctx2 = _prepare_plugin_context(db, agent, "我刚才说的口令是什么？")
-        assert "天枢星" in injected_2, injected_2
-        assert injected_2.count("历史记忆（跨轮召回）") == 1, f"Duplicate memory header: {injected_2}"
-        print("CHECK 4 OK: systemPrompt.section, pii_guard after_llm redaction, and memory recall verified with no duplicate header")
+        # Turn 2: 未达高水位前应从短期记忆恢复热历史；after_llm 后触发 high_watermark_turns=2 自动归档第 1 轮
+        injected_2, _, p_ctx2 = _prepare_plugin_context(db, agent, "补充一下，备用暗号是玉衡星")
+        assert any("天枢星" in (m.get("content") or "") for m in (p_ctx2.hot_history or [])), p_ctx2.hot_history
+        run_service.run_lifecycle_hook(
+            db, agent, p_ctx2, "after_llm", {"answer": "好的，已补充记录备用暗号玉衡星。"}
+        )
+
+        # Turn 3: 归档后注入 Zone B 索引目录（无重复标题），并可通过 recall_short_term_memory 工具在 Node 侧无损召回第 1 轮
+        injected_3, _, p_ctx3 = _prepare_plugin_context(db, agent, "我刚才说的口令是什么？")
+        assert "### 会话短期记忆目录" in injected_3, injected_3
+        assert injected_3.count("### 会话短期记忆目录") == 1, f"Duplicate STM Zone B header: {injected_3}"
+        tool_registry.set_active_session_context(p_ctx3.session_key)
+        try:
+            recalled = tool_registry.invoke(db, agent, "recall_short_term_memory", {"query": "口令 天枢星"})
+        finally:
+            tool_registry.set_active_session_context("")
+        assert "天枢星" in recalled, f"Expected 天枢星 in recall output: {recalled}"
+        print("CHECK 4 OK: systemPrompt.section, pii_guard after_llm redaction, Zone B compaction & STM recall verified")
         print("ALL PHASE 2 E2E CHECKS PASSED!")
     finally:
         db.query(Agent).filter(Agent.name == AGENT_NAME).delete()

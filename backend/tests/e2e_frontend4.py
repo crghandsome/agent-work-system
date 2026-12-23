@@ -31,7 +31,7 @@ def main() -> int:
         pg.locator("#ag-n").fill(f"ui-pro-{U}")
         pg.locator("#ag-d").fill("UI测试专业Agent")
         pg.locator("#ag-p").fill("你是专业助手，回答简洁。")
-        pg.locator("#ag-mem").select_option("memory_simple")
+        pg.locator("#ag-mem").select_option("memory_short_term")
         pg.locator("#ag-int").select_option("intent_keyword")
         pg.get_by_role("button", name="校验并发布").click()
         pg.wait_for_function("() => document.querySelector('#ag-msg')?.textContent?.includes('发布成功')", timeout=20000)

@@ -18,17 +18,25 @@ from .audit_service import audit
 
 # 内置插件的功能简介（对齐 DSH meta.description）
 BUILTIN_DESCRIPTIONS = {
-    "memory_simple": "跨轮持久化记忆插件：按 Agent 隔离落盘保存用户事实、偏好与对话摘要，下一轮自动按相关度与新鲜度召回。",
+    "memory_short_term": "全量短期记忆插件：100%无损持久化当前会话历史轮次，维护「页码/章节」两级主题索引目录并自动防旧方案污染，支持按主题或混合检索无损召回原文。",
+    "memory_long_term": "跨会话长期记忆插件（Neo4j本体图谱）：构建用户画像/行业领域/公司业务三大 Ontology 与挂载式经验记忆卡，支持 LLM 语义选实体多跳安全模板召回、本体受控自我生长与 3D 图谱实时可视化。",
     "intent_keyword": "关键词意图路由插件：识别闲聊/检索/总结/任务执行等意图，闲聊自动跳过无效 RAG，检索自动扩大召回并注入策略指引。",
     "compress_truncate": "相关性上下文压缩插件：对 RAG 召回片段去重，按查询关键词优先抽取高相关句子并按总字符预算精准压缩。",
+    "compress_zone_d": "Zone D 动态防爆压缩插件：未超限零损耗直通；当轮用户输入/RAG/工具返回超限时先旁路无损暂存内存，再按 JSON/日志/长文档/代码分模态提炼结构骨架，支持 read_zone_d_buffer 游标切片精读与 ReAct 步间衰减。",
     "pii_guard": "合规审核与隐私脱敏插件：在四阶段钩子中自动对手机号、身份证号等敏感信息脱敏，并支持配置敏感词与危险工具拦截。",
 }
 
 # 运行机制：插件通过 Cordis 钩子与扩展能力接入 Runtime
 BUILTIN_MECHANISMS = {
-    "memory_simple": (
-        "自动注册 Cordis 钩子 agent/pre-step（对话前从 ctx.storage 按相关度+新鲜度召回 Top-K 记忆注入系统提示词）、"
-        "agent/after-llm（对话后提炼用户偏好与摘要持久化落盘）与 systemPrompt.section，实现跨轮与跨重启记忆。"
+    "memory_short_term": (
+        "三区滑动窗口与全量索引闭环：对话前（agent/pre-step & systemPrompt.section）注入 Zone B 紧凑主题索引目录并按水位裁剪 Zone C 热窗口（超长轮自动折叠）；"
+        "推理中通过 ctx.tools.register 暴露 recall_short_term_memory 工具按 topic_id/turn_range 或会话内混合检索无损召回原文，出库自动附带废弃警告封条与局部修订补丁，且召回正文阅后即焚不回写热历史；"
+        "对话后（agent/after-llm）无损追加原文轮次、运行否定词实时轻钩子消除时间差盲区，并在达高水位时触发 7 算子主题切分与回跳合并。"
+    ),
+    "memory_long_term": (
+        "纯 Neo4j 5.x 图谱+原生 HNSW 向量一体化闭环：对话前（agent/pre-step & systemPrompt.section）注入 Zone B 常驻 HARD 红线与轻量本体导航目录；"
+        "推理中暴露 recall_ontology_memory / remember_memory / forget_memory 工具，由主 LLM 语义分析消解指代后选实体填入 4 套预编译安全 Cypher 模板（1~2 跳邻居与交集经验卡 / <=3 跳双起点最短路径桥接 / <=4 跳行业规则垂直溯源 / 经验卡向量情境检索），结果路径化渲染进 Zone D 阅后即焚；"
+        "支持 5 条硬门禁本体自生长蓄水池与侧边栏 3D 本体图谱实时同步演进。"
     ),
     "intent_keyword": (
         "自动注册 Cordis 钩子 rag/before（并在 DSH 桌面端兼容回退至 agent/pre-step）："
@@ -37,6 +45,11 @@ BUILTIN_MECHANISMS = {
     "compress_truncate": (
         "自动注册 Cordis 钩子 rag/after（并在 DSH 桌面端兼容回退至 agent/pre-step）："
         "对 RAG 命中片段去重，按提问关键词做句级相关性打分并在总字符预算内精准裁剪，大幅降低上下文 token 消耗。"
+    ),
+    "compress_zone_d": (
+        "自动注册 Cordis 钩子 agent/pre-step、tools/post-execute、agent/after-llm、systemPrompt.section 与工具 read_zone_d_buffer："
+        "不超限 100% 原样直通；超限时将 100% 原文旁路暂存并分配 D_USER_0/D_TOOL_k 句柄，按 JSON/日志/长文档/代码四模态零延迟提炼骨架入 Zone D，"
+        "推理中按游标局部精读并配合 ReAct 步间近清远淡衰减，本轮结束阅后即焚清理暂存。"
     ),
     "pii_guard": (
         "自动注册 tools/guard、agent/pre-step、tools/post-execute 与 agent/after-llm 全链路钩子："
@@ -51,8 +64,10 @@ def behavior_guide() -> dict:
         "http_webhook": "HTTP POST 调用外部微服务（配置 url / hooks 支持 before_rag/after_rag/before_llm/before_tool/after_tool/after_llm），在指定阶段改写上下文、参数/结果或拦截。",
         "content_filter": "配置型合规审核与脱敏（配置 hooks / block_keywords / block_tools / redact_patterns / block_message），支持全阶段生命周期钩子。",
         "intent_keywords": "注册 rag/before 钩子扫描用户输入关键词，命中闲聊跳过 RAG、命中检索扩大召回。",
+        "memory_short_term": "注册 agent/pre-step、agent/after-llm、systemPrompt.section 与 recall_short_term_memory 工具，实现全量无损短期记忆与防旧方案污染主题索引。",
         "memory_echo": "注册 agent/pre-step 与 agent/after-llm，把记忆召回注入系统指令并在回答后写入记忆。",
         "compress_truncate": "注册 rag/after 钩子按 max_chars 与相关性截断 RAG 检索片段，减少 token 消耗。",
+        "compress_zone_d": "注册 agent/pre-step、tools/post-execute、agent/after-llm 与 read_zone_d_buffer 工具，实现 Zone D 旁路暂存、分模态骨架压缩与游标精读。",
         "inject_system": "调用 ctx.systemPrompt.section 把 config.prompt 注入系统指令，直接改变 LLM 角色/风格/约束。",
         "passthrough": "仅注册基础元数据，不改变运行时上下文（默认空行为）。",
     }
@@ -168,7 +183,9 @@ def rebuild_index_from_disk(db: Session) -> int:
 
 
 def ensure_descriptions(db: Session) -> None:
-    """为存量内置插件回填简介与机制描述（幂等）。"""
+    """为存量内置插件回填简介、机制描述与缺失配置 Schema 默认键（幂等）。"""
+    from ..plugins.builtin import PLUGIN_REGISTRY
+
     changed = False
     for p in db.query(Plugin).all():
         if p.builtin and not p.description:
@@ -176,7 +193,10 @@ def ensure_descriptions(db: Session) -> None:
             p.source = p.source or "builtin"
             changed = True
         if p.builtin and p.key in BUILTIN_MECHANISMS and (
-            not p.mechanism or "Runtime 的 intent 阶段" in p.mechanism or "RAG 检索之后的 compress 阶段" in p.mechanism
+            not p.mechanism
+            or "Runtime 的 intent 阶段" in p.mechanism
+            or "RAG 检索之后的 compress 阶段" in p.mechanism
+            or "memory/<agent>.json" in p.mechanism
         ):
             p.mechanism = BUILTIN_MECHANISMS[p.key]
             changed = True
@@ -189,6 +209,30 @@ def ensure_descriptions(db: Session) -> None:
         if p.config_schema is None:
             p.config_schema = {}
             changed = True
+        if p.builtin and p.key in PLUGIN_REGISTRY:
+            reg_p = PLUGIN_REGISTRY[p.key]
+            reg_schema = getattr(reg_p, "config_schema", None) or {}
+            if reg_schema:
+                merged_schema = dict(p.config_schema or {})
+                s_changed = False
+                for sk, sv in reg_schema.items():
+                    if sk not in merged_schema:
+                        merged_schema[sk] = sv
+                        s_changed = True
+                if s_changed:
+                    p.config_schema = merged_schema
+                    changed = True
+            reg_defaults = getattr(reg_p, "default_config", None) or {}
+            if reg_defaults:
+                merged_cfg = dict(p.config or {})
+                c_changed = False
+                for ck, cv in reg_defaults.items():
+                    if ck not in merged_cfg:
+                        merged_cfg[ck] = cv
+                        c_changed = True
+                if c_changed:
+                    p.config = merged_cfg
+                    changed = True
     if changed:
         db.commit()
 
@@ -531,10 +575,12 @@ def register_installed_bundle(
             extra_info["dsh_commands"] = dsh_cmds
             extra_info["dsh_web_routes"] = dsh_routes
             extra_info["dsh_search_providers"] = dsh_search
+            desc_ep = str(desc.get("extension_point") or "")
             ep = (
                 "ModelProvider" if dsh_models
                 else ("WebSearchProvider" if dsh_search
-                      else ("ToolProvider" if tool_names else (desc.get("extension_point") or "HostPlugin")))
+                      else (desc_ep if desc_ep == "MemoryProvider"
+                            else ("ToolProvider" if tool_names else (desc_ep or "HostPlugin"))))
             )
             slot_sem = "pipeline"
             cfg["_dsh_kind"] = "host"

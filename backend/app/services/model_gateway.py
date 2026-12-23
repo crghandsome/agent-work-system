@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import time
+from urllib.parse import urlparse
 import httpx
 
 from ..config import get_settings
@@ -78,6 +79,13 @@ def _fetch_endpoint_models(base_url: str, api_key: str) -> list[str]:
         return []
 
 
+def _host_hint(url: str) -> str:
+    try:
+        return urlparse((url or "").strip()).netloc
+    except Exception:
+        return ""
+
+
 def _refresh_models_cache(force: bool = False) -> list[dict]:
     global _models_cache_at, _models_cache_list, _model_provider_map
     now = time.monotonic()
@@ -101,7 +109,15 @@ def _refresh_models_cache(force: bool = False) -> list[dict]:
     entries: list[dict] = []
     seen: set[str] = set()
 
-    def _add(mid: str, provider_key: str, tag: str, *, is_default: bool = False):
+    def _add(
+        mid: str,
+        provider_key: str,
+        tag: str,
+        *,
+        is_default: bool = False,
+        source_type: str = "gateway",
+        source_hint: str = "",
+    ):
         if not mid or mid in seen:
             return
         seen.add(mid)
@@ -111,61 +127,81 @@ def _refresh_models_cache(force: bool = False) -> list[dict]:
             "id": mid,
             "label": mid,
             "provider": tag,
+            "api_source": tag,
+            "source_type": source_type,
+            "api_endpoint": source_hint,
             "thinking": mid.lower().startswith("qwen") or mid.startswith("MiniMax"),
             "default": is_default,
         })
 
-    # 置顶常用推荐模型
-    if s.anthropic_base_url and s.anthropic_auth_token and s.anthropic_model:
-        _add(s.anthropic_model, "primary", "MiniMax", is_default=True)
+    # 按 API 来源连续分组归档：MiniMax -> 百炼 -> 启用的 DSH 插件
+    if s.anthropic_base_url and s.anthropic_auth_token:
+        mm_hint = _host_hint(s.anthropic_base_url)
+        if s.anthropic_model:
+            _add(s.anthropic_model, "primary", "MiniMax", is_default=True, source_type="gateway", source_hint=mm_hint)
+        for mid in sorted(primary_ids, key=str.lower):
+            _add(mid, "primary", "MiniMax", source_type="gateway", source_hint=mm_hint)
+
     if s.qwen_base_url and s.qwen_api_key:
+        qw_hint = _host_hint(s.qwen_base_url)
         for pinned in (s.qwen_model, "qwen3.8-flash"):
             if pinned and (pinned in qwen_ids or not qwen_ids):
-                _add(pinned, "qwen", "百炼", is_default=(not entries))
-
-    # 追加主网关其余模型
-    for mid in sorted(primary_ids, key=str.lower):
-        _add(mid, "primary", "MiniMax")
-
-    # 追加百炼网关其余模型
-    for mid in sorted(qwen_ids, key=str.lower):
-        _add(mid, "qwen", "百炼")
+                _add(pinned, "qwen", "百炼", is_default=(not entries), source_type="gateway", source_hint=qw_hint)
+        for mid in sorted(qwen_ids, key=str.lower):
+            _add(mid, "qwen", "百炼", source_type="gateway", source_hint=qw_hint)
 
     # 追加全局启用的 DSH Model Provider 插件注册的模型（如 dsh-connect-workbuddy 等）
     try:
         from . import plugin_runtime_client
 
         plugin_models = plugin_runtime_client.list_llm_models()
+        grouped_plugin_models: dict[str, list[dict]] = {}
         for pm in plugin_models:
-            pmid = str(pm.get("id") or "").strip()
-            raw_id = str(pm.get("raw_id") or "").strip()
-            if not pmid or pmid in seen:
-                continue
-            seen.add(pmid)
-            prov_map[pmid] = f"dsh_plugin:{pmid}"
-            prov_map[pmid.lower()] = f"dsh_plugin:{pmid}"
-            if raw_id and raw_id not in prov_map:
-                prov_map[raw_id] = f"dsh_plugin:{pmid}"
-                prov_map[raw_id.lower()] = f"dsh_plugin:{pmid}"
-            badge = pm.get("badge")
-            badge_txt = badge.get("text") if isinstance(badge, dict) else ""
-            base_label = str(pm.get("label") or raw_id or pmid)
-            label = f"{base_label} · {badge_txt}" if badge_txt else base_label
-            entries.append({
-                "id": pmid,
-                "label": label,
-                "provider": str(pm.get("provider_label") or pm.get("provider") or "DSH 插件"),
-                "plugin_key": str(pm.get("plugin_key") or ""),
-                "thinking": bool(pm.get("reasoning", False)),
-                "context_window": pm.get("context_window") or 0,
-                "input_modalities": pm.get("input_modalities") or ["text"],
-                "default": (not entries),
-            })
+            provider_label = str(pm.get("provider_label") or pm.get("provider") or "DSH 插件")
+            grouped_plugin_models.setdefault(provider_label, []).append(pm)
+
+        for provider_label, items in grouped_plugin_models.items():
+            for pm in items:
+                pmid = str(pm.get("id") or "").strip()
+                raw_id = str(pm.get("raw_id") or "").strip()
+                if not pmid or pmid in seen:
+                    continue
+                seen.add(pmid)
+                prov_map[pmid] = f"dsh_plugin:{pmid}"
+                prov_map[pmid.lower()] = f"dsh_plugin:{pmid}"
+                if raw_id and raw_id not in prov_map:
+                    prov_map[raw_id] = f"dsh_plugin:{pmid}"
+                    prov_map[raw_id.lower()] = f"dsh_plugin:{pmid}"
+                badge = pm.get("badge")
+                badge_txt = badge.get("text") if isinstance(badge, dict) else ""
+                base_label = str(pm.get("label") or raw_id or pmid)
+                label = f"{base_label} · {badge_txt}" if badge_txt else base_label
+                plugin_key = str(pm.get("plugin_key") or "")
+                entries.append({
+                    "id": pmid,
+                    "label": label,
+                    "provider": provider_label,
+                    "api_source": provider_label,
+                    "source_type": "plugin",
+                    "api_endpoint": f"plugin:{plugin_key}" if plugin_key else "dsh-plugin",
+                    "plugin_key": plugin_key,
+                    "thinking": bool(pm.get("reasoning", False)),
+                    "context_window": pm.get("context_window") or 0,
+                    "input_modalities": pm.get("input_modalities") or ["text"],
+                    "default": (not entries),
+                })
     except Exception:
         pass
 
     if not entries:
-        _add(s.anthropic_model, "primary", "Default", is_default=True)
+        _add(
+            s.anthropic_model,
+            "primary",
+            "Default",
+            is_default=True,
+            source_type="gateway",
+            source_hint=_host_hint(s.anthropic_base_url),
+        )
 
     _model_provider_map = prov_map
     _models_cache_list = entries

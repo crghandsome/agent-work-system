@@ -25,7 +25,7 @@ with sync_playwright() as p:
     pg.wait_for_timeout(300)
 
     # 2. key 概念说明
-    card = pg.locator('.pl-card[data-key="memory_simple"]')
+    card = pg.locator('.pl-card[data-key="memory_short_term"]')
     assert "唯一标识" in card.inner_text(), "卡片未说明 key 含义"
     print("✓ 卡片说明 key 是唯一标识")
 
@@ -46,7 +46,7 @@ with sync_playwright() as p:
     pg.locator("#pl-e-mech").fill("改后的运行机制说明")
     pg.locator(".modal-mask").last.locator("#modal-ok").click()
     pg.wait_for_timeout(600)
-    assert "改后的内存插件简介" in pg.locator('.pl-card[data-key="memory_simple"]').inner_text()
+    assert "改后的内存插件简介" in pg.locator('.pl-card[data-key="memory_short_term"]').inner_text()
     print("✓ 内置插件可修改（含运行机制）")
 
     # 5. 删除内置插件（验证后有卸载按钮）

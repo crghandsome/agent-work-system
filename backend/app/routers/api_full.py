@@ -916,7 +916,7 @@ class AgentOutFull(AgentOut):
     @classmethod
     def _wf(cls, v): return v if isinstance(v, dict) else {}
 
-    @field_validator("eval_set", "sub_agents", "skill_keys", mode="before")
+    @field_validator("eval_set", "sub_agents", "skill_keys", "tool_keys", mode="before")
     @classmethod
     def _lst(cls, v): return v if isinstance(v, list) else []
 
@@ -938,8 +938,8 @@ def create_agent_full(body: AgentCreateFull, db: Session = Depends(get_db)):
         agent, warnings = agent_service.create_agent(
             db, name=body.name, description=body.description, system_prompt=body.system_prompt,
             model=body.model, skill_keys=body.skill_keys, plugin_keys=body.plugin_keys,
-            plugin_config=body.plugin_config, workflow=body.workflow, eval_set=body.eval_set,
-            is_orchestrator=body.is_orchestrator, sub_agents=body.sub_agents,
+            plugin_config=body.plugin_config, tool_keys=body.tool_keys, workflow=body.workflow,
+            eval_set=body.eval_set, is_orchestrator=body.is_orchestrator, sub_agents=body.sub_agents,
         )
     except agent_service.AssemblyValidationError as exc:
         raise HTTPException(422, {"rule": exc.rule, "message": exc.message})
@@ -964,7 +964,7 @@ def update_agent_full(agent_id: str, body: AgentCreateFull, db: Session = Depend
         raise HTTPException(404, "Agent 不存在")
     old_name = a.name
     # 逐字段更新（版本不变，保留历史 id）
-    for k in ("description", "system_prompt", "model", "skill_keys", "plugin_keys",
+    for k in ("description", "system_prompt", "model", "skill_keys", "tool_keys", "plugin_keys",
               "plugin_config", "workflow", "eval_set", "is_orchestrator", "sub_agents"):
         v = getattr(body, k)
         if v is not None:
@@ -1213,7 +1213,9 @@ def playground(agent_id: str, body: RunCreate, db: Session = Depends(get_db)):
     agent = db.query(Agent).filter(Agent.id == agent_id).order_by(Agent.version.desc()).first()
     if not agent:
         raise HTTPException(404, "Agent 不存在")
-    run = market_service.run_playground(db, agent, body.input, history=body.history, model=body.model)
+    run = market_service.run_playground(
+        db, agent, body.input, history=body.history, model=body.model, session_id=body.session_id,
+    )
     db.commit()
     return run
 
@@ -1232,6 +1234,7 @@ def playground_stream(agent_id: str, body: RunCreate, db: Session = Depends(get_
     text = body.input
     history = body.history
     model_override = body.model
+    session_id = body.session_id
 
     def frame(obj: dict) -> str:
         return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
@@ -1241,11 +1244,12 @@ def playground_stream(agent_id: str, body: RunCreate, db: Session = Depends(get_
         try:
             a = bg.query(Agent).filter(Agent.id == agent_id).order_by(Agent.version.desc()).first()
             run = market_service.run_playground(
-                bg, a, text, on_event=emit, history=history, model=model_override,
+                bg, a, text, on_event=emit, history=history, model=model_override, session_id=session_id,
             )
             bg.commit()
             emit({"type": "done", "status": run.status, "output": run.output_text,
-                  "steps": run.steps, "token_usage": run.token_usage})
+                  "steps": run.steps, "token_usage": run.token_usage,
+                  "context_usage": (run.token_usage or {}).get("context_usage")})
         except Exception as exc:
             emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
         finally:
@@ -1263,7 +1267,9 @@ def create_run(agent_id: str, body: RunCreate, db: Session = Depends(get_db)):
     agent = db.query(Agent).filter(Agent.id == agent_id).order_by(Agent.version.desc()).first()
     if not agent or agent.status != "published":
         raise HTTPException(404, "Agent 不存在或未发布")
-    run = run_service.run_agent(db, agent, body.input, use_rag=body.use_rag, history=body.history)
+    run = run_service.run_agent(
+        db, agent, body.input, use_rag=body.use_rag, history=body.history, session_id=body.session_id,
+    )
     db.commit()
     return run
 
@@ -1837,12 +1843,27 @@ def orch_start(db: Session = Depends(get_db)):
 
 @router.get("/orchestrator/sessions")
 def orch_list(db: Session = Depends(get_db)):
-    """历史会话列表（按最近更新倒序）。"""
+    """历史会话列表（按最近更新倒序；先按轻量列取 ID 避免大 history JSON 撑爆 MySQL sort_buffer）。"""
     from ..models import OrchestratorSession
 
-    rows = (db.query(OrchestratorSession)
+    ordered_ids = [
+        r[0]
+        for r in (
+            db.query(OrchestratorSession.id)
             .order_by(OrchestratorSession.updated_at.desc())
-            .limit(100).all())
+            .limit(100)
+            .all()
+        )
+    ]
+    if not ordered_ids:
+        return []
+    row_map = {
+        s.id: s
+        for s in db.query(OrchestratorSession)
+        .filter(OrchestratorSession.id.in_(ordered_ids))
+        .all()
+    }
+    rows = [row_map[sid] for sid in ordered_ids if sid in row_map]
     return [{
         "session_id": s.id, "title": s.title,
         "updated_at": str(s.updated_at), "trace_id": s.trace_id,
@@ -1855,12 +1876,14 @@ def orch_list(db: Session = Depends(get_db)):
 @router.delete("/orchestrator/sessions/{sid}")
 def orch_delete(sid: str, db: Session = Depends(get_db)):
     from ..models import OrchestratorSession
+    from ..plugins.builtin import delete_stm_session_storage
     from ..services.chat_queue import queue
 
     s = db.query(OrchestratorSession).filter(OrchestratorSession.id == sid).first()
     if not s:
         raise HTTPException(404, "会话不存在")
     queue.cancel_session(sid)
+    delete_stm_session_storage(f"orchestrator:{sid}")
     db.delete(s)
     db.commit()
     return {"ok": True}
@@ -1924,9 +1947,9 @@ def orch_chat_stream(sid: str, body: DialogReplyIn, db: Session = Depends(get_db
                 queue.finish(sid, msg.id, "canceled" if state and state["canceled"] else "failed")
                 return
             try:
-                # event_sink：子 Agent 的实时事件直接写入 SSE 缓冲（委托在同步调用里产生）
+                # event_sink：子 Agent 与阻塞型交互（ask_user / plan）的实时事件直接写入 SSE 缓冲
                 def _sink(payload: dict):
-                    if payload.get("phase") == "sub":
+                    if payload.get("phase") == "sub" or payload.get("type") in ("ask_user", "ask_user_resolved", "plan"):
                         queue.append_event(msg.id, payload)
                 for ev in orchestrator_service.chat_stream(
                     bg_db, bg_s, msg.text, msg.id, msg.cancel, event_sink=_sink, model=selected_model
@@ -2067,7 +2090,362 @@ def audit_events(limit: int = 50, db: Session = Depends(get_db)):
              "detail": r.detail, "created_at": str(r.created_at)} for r in rows]
 
 
+def _extract_run_meta(r: AgentRun, agent_map: dict[str, str], a2a_run_ids: set[str]) -> dict:
+    tu = r.token_usage if isinstance(r.token_usage, dict) else {}
+    ctx_u = tu.get("context_usage") if isinstance(tu.get("context_usage"), dict) else {}
+    raw_src = str(tu.get("source") or "")
+    if r.id in a2a_run_ids:
+        src = "a2a"
+    elif raw_src == "chat" or r.agent_id == "orchestrator":
+        src = "chat"
+    else:
+        src = "playground"
+    src_label = {"chat": "智能对话", "a2a": "A2A 委托", "playground": "Playground"}.get(src, src)
+
+    duration_ms = int(tu.get("duration_ms") or 0)
+    if duration_ms <= 0 and r.created_at and r.finished_at:
+        try:
+            delta = int((r.finished_at - r.created_at).total_seconds() * 1000)
+            if delta > 0:
+                duration_ms = delta
+        except Exception:
+            pass
+
+    steps = r.steps if isinstance(r.steps, list) else []
+    if duration_ms <= 0 and steps:
+        duration_ms = sum(int(s.get("ms") or 0) for s in steps if isinstance(s, dict))
+
+    model = str(tu.get("model") or ctx_u.get("model") or "")
+    if not model:
+        for s in steps:
+            if isinstance(s, dict) and s.get("model"):
+                model = str(s["model"])
+                break
+
+    tools_used: list[str] = []
+    skip_steps = {"rag", "llm", "fallback", "before_tool", "after_tool", "before_llm", "after_llm",
+                  "agent/pre-step", "agent/after-llm", "rag/before", "rag/after", "slash_command"}
+    for s in steps:
+        if not isinstance(s, dict):
+            continue
+        act = str(s.get("action") or s.get("step") or "").strip()
+        if act and act not in skip_steps and act not in tools_used:
+            tools_used.append(act)
+
+    in_tok = int(tu.get("input_tokens") or 0)
+    out_tok = int(tu.get("output_tokens") or 0)
+    tok_total = (in_tok + out_tok) or int(ctx_u.get("total_tokens") or 0)
+    agent_name = agent_map.get(r.agent_id) or ("主 Agent（智能对话）" if r.agent_id == "orchestrator" else r.agent_id)
+    return {
+        "agent_name": agent_name,
+        "source": src,
+        "source_label": src_label,
+        "model": model,
+        "duration_ms": duration_ms,
+        "steps_count": len(steps),
+        "tools_used": tools_used[:8],
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "tokens_total": tok_total,
+        "context_usage": ctx_u,
+    }
+
+
+@router.get("/runs")
+def list_agent_runs(
+    agent: str = "",
+    status: str = "",
+    source: str = "",
+    q: str = "",
+    limit: int = 30,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+):
+    """治理运行日志列表：汇总主 Agent（智能对话）、Playground 与 A2A 委托的每一次 Agent 运行。"""
+    from sqlalchemy import func, or_
+
+    agent_rows = db.query(Agent.id, Agent.name).all()
+    agent_map: dict[str, str] = {aid: aname for aid, aname in agent_rows}
+    a2a_run_ids = {
+        rid for (rid,) in db.query(A2ATask.run_id).filter(A2ATask.run_id != "").all() if rid
+    }
+
+    qry = db.query(AgentRun)
+    if agent:
+        matched_ids = [aid for aid, aname in agent_map.items() if aid == agent or aname == agent]
+        if matched_ids:
+            qry = qry.filter(AgentRun.agent_id.in_(matched_ids))
+        else:
+            qry = qry.filter(AgentRun.agent_id == agent)
+    if status:
+        qry = qry.filter(AgentRun.status == status)
+    if q.strip():
+        like = f"%{q.strip()}%"
+        qry = qry.filter(
+            or_(
+                AgentRun.id.ilike(like),
+                AgentRun.input_text.ilike(like),
+                AgentRun.output_text.ilike(like),
+                AgentRun.error.ilike(like),
+            )
+        )
+    if source == "a2a":
+        qry = qry.filter(AgentRun.id.in_(a2a_run_ids)) if a2a_run_ids else qry.filter(AgentRun.id == "__none__")
+
+    total = qry.count()
+    # 统计概览
+    st_rows = qry.with_entities(AgentRun.status, func.count(AgentRun.id)).group_by(AgentRun.status).all()
+    st_counts = {st: cnt for st, cnt in st_rows}
+
+    lim = max(1, min(limit, 100))
+    off = max(0, offset)
+    if source in ("chat", "playground"):
+        # source=chat/playground 需按 token_usage.source 区分
+        candidates = qry.order_by(AgentRun.created_at.desc()).limit(500).all()
+        filtered_rows = []
+        for r in candidates:
+            meta = _extract_run_meta(r, agent_map, a2a_run_ids)
+            if meta["source"] == source:
+                filtered_rows.append((r, meta))
+        total = len(filtered_rows)
+        st_counts = {}
+        for r, _m in filtered_rows:
+            st_counts[r.status] = st_counts.get(r.status, 0) + 1
+        page_pairs = filtered_rows[off : off + lim]
+    else:
+        rows = qry.order_by(AgentRun.created_at.desc()).offset(off).limit(lim).all()
+        page_pairs = [(r, _extract_run_meta(r, agent_map, a2a_run_ids)) for r in rows]
+
+    durations = [m["duration_ms"] for _r, m in page_pairs if m["duration_ms"] > 0]
+    avg_ms = int(sum(durations) / len(durations)) if durations else 0
+
+    items = []
+    for r, meta in page_pairs:
+        items.append({
+            "id": r.id,
+            "agent_id": r.agent_id,
+            "agent_name": meta["agent_name"],
+            "agent_version": r.agent_version,
+            "status": r.status,
+            "source": meta["source"],
+            "source_label": meta["source_label"],
+            "model": meta["model"],
+            "input_preview": (r.input_text or "").replace("\n", " ")[:140],
+            "output_preview": (r.output_text or "").replace("\n", " ")[:160],
+            "error": (r.error or "")[:200],
+            "steps_count": meta["steps_count"],
+            "tools_used": meta["tools_used"],
+            "files_count": len(r.files or []),
+            "duration_ms": meta["duration_ms"],
+            "input_tokens": meta["input_tokens"],
+            "output_tokens": meta["output_tokens"],
+            "tokens_total": meta["tokens_total"],
+            "created_at": str(r.created_at),
+            "finished_at": str(r.finished_at) if r.finished_at else "",
+        })
+
+    # 有运行记录的 Agent 筛选列表（按名称去重）
+    used_agent_ids = [aid for (aid,) in db.query(AgentRun.agent_id).distinct().all() if aid]
+    seen_names: set[str] = set()
+    agent_options = []
+    for aid in used_agent_ids:
+        aname = agent_map.get(aid) or ("主 Agent（智能对话）" if aid == "orchestrator" else aid)
+        if aname not in seen_names:
+            seen_names.add(aname)
+            agent_options.append({"id": aid, "name": aname})
+    agent_options.sort(key=lambda x: x["name"].lower())
+
+    return {
+        "total": total,
+        "limit": lim,
+        "offset": off,
+        "stats": {
+            "total": total,
+            "succeeded": st_counts.get("succeeded", 0),
+            "failed": st_counts.get("failed", 0),
+            "running": st_counts.get("running", 0),
+            "avg_duration_ms": avg_ms,
+        },
+        "agents": agent_options,
+        "items": items,
+    }
+
+
+@router.get("/runs/{run_id}")
+def get_agent_run_detail(run_id: str, db: Session = Depends(get_db)):
+    """获取单次 Agent 运行的完整详情（输入、输出、步骤轨迹、插件/工具观测、交付文件、Token 与 A2A 关联）。"""
+    r = db.query(AgentRun).filter(AgentRun.id == run_id).first()
+    if not r:
+        raise HTTPException(404, f"运行记录不存在: {run_id}")
+    agent_map = {aid: aname for aid, aname in db.query(Agent.id, Agent.name).all()}
+    task = db.query(A2ATask).filter(A2ATask.run_id == r.id).first()
+    a2a_run_ids = {r.id} if task else set()
+    meta = _extract_run_meta(r, agent_map, a2a_run_ids)
+    return {
+        "id": r.id,
+        "agent_id": r.agent_id,
+        "agent_name": meta["agent_name"],
+        "agent_version": r.agent_version,
+        "status": r.status,
+        "source": meta["source"],
+        "source_label": meta["source_label"],
+        "model": meta["model"],
+        "input_text": r.input_text or "",
+        "output_text": r.output_text or "",
+        "error": r.error or "",
+        "steps": r.steps or [],
+        "files": r.files or [],
+        "token_usage": r.token_usage or {},
+        "context_usage": meta["context_usage"],
+        "duration_ms": meta["duration_ms"],
+        "input_tokens": meta["input_tokens"],
+        "output_tokens": meta["output_tokens"],
+        "tokens_total": meta["tokens_total"],
+        "created_at": str(r.created_at),
+        "finished_at": str(r.finished_at) if r.finished_at else "",
+        "a2a_task": (
+            {
+                "id": task.id,
+                "trace_id": task.trace_id,
+                "direction": task.direction,
+                "agent_name": task.agent_name,
+                "parent_task_id": task.parent_task_id,
+                "state": task.state,
+            }
+            if task
+            else None
+        ),
+    }
+
+
 # ══ 交付文件：Skill 脚本生成的报告等产物 ══
+
+class AskReplyIn(BaseModel):
+    answer: str = ""
+    canceled: bool = False
+
+
+@router.post("/interactions/ask/{ask_id}/reply")
+def reply_pending_ask(ask_id: str, body: AskReplyIn):
+    """静默回传用户在确认卡片中的选择/自定义输入，唤醒阻塞等待中的 Agent 线程继续执行。"""
+    from ..services import p1_tools_service
+
+    res = p1_tools_service.resolve_ask_user(ask_id, answer=body.answer, canceled=body.canceled)
+    if not res.get("ok"):
+        raise HTTPException(404, res.get("error") or "确认请求不存在或已过期")
+    return res
+
+
+@router.get("/interactions/ask/pending")
+def list_pending_asks(session_key: str = ""):
+    from ..services import p1_tools_service
+
+    return {"items": p1_tools_service.get_pending_asks(session_key=session_key)}
+
+
+@router.get("/notifications")
+def list_notifications(limit: int = 50):
+    """查询平台站内通知收件箱（由 send_notification 写入）。"""
+    from ..services import p2_tools_service
+
+    return {"items": p2_tools_service.list_inbox_notifications(limit=limit)}
+
+
+@router.delete("/notifications")
+def clear_notifications():
+    """清空站内通知收件箱。"""
+    from ..services import p2_tools_service
+
+    with p2_tools_service._NOTIFY_LOCK:
+        fp = p2_tools_service._notify_dir() / "inbox.json"
+        if fp.is_file():
+            fp.write_text("[]", encoding="utf-8")
+    return {"ok": True}
+
+
+class ScheduleCreateIn(BaseModel):
+    name: str
+    prompt: str
+    cron: str = ""
+    delay_seconds: int = 0
+    run_at: str = ""
+    agent_name: str = "orchestrator"
+    notify_channel: str = "in_app"
+
+
+class ScheduleToggleIn(BaseModel):
+    enabled: bool | None = None
+
+
+@router.get("/schedules")
+def list_schedules_api():
+    """查询所有已配置的定时/周期任务及通知渠道。"""
+    from ..services import p2_tools_service
+
+    with p2_tools_service._SCHED_LOCK:
+        items = p2_tools_service._load_schedules()
+        running = sorted(p2_tools_service._RUNNING_SCHED_IDS)
+    channels = list(p2_tools_service._load_channels().keys())
+    return {"items": list(reversed(items)), "running_ids": running, "channels": channels}
+
+
+@router.post("/schedules")
+def create_schedule_api(body: ScheduleCreateIn, db: Session = Depends(get_db)):
+    from ..services import p2_tools_service
+
+    out = p2_tools_service.schedule_task(
+        db,
+        None,
+        action="create",
+        name=body.name,
+        prompt=body.prompt,
+        cron=body.cron,
+        delay_seconds=body.delay_seconds,
+        run_at=body.run_at,
+        agent_name=body.agent_name,
+        notify_channel=body.notify_channel,
+    )
+    if not out.startswith("[schedule_task]"):
+        raise HTTPException(400, out)
+    return {"ok": True, "message": out}
+
+
+@router.post("/schedules/{task_id}/toggle")
+def toggle_schedule_api(task_id: str, body: ScheduleToggleIn | None = None, db: Session = Depends(get_db)):
+    from ..services import p2_tools_service
+
+    en = body.enabled if body is not None else None
+    out = p2_tools_service.schedule_task(db, None, action="toggle", task_id=task_id, enabled=en)
+    if not out.startswith("[schedule_task]"):
+        raise HTTPException(404, out)
+    return {"ok": True, "message": out}
+
+
+@router.post("/schedules/{task_id}/run")
+def run_schedule_now_api(task_id: str):
+    """在后台线程立即触发一次定时任务执行（避免阻塞前端请求）。"""
+    import threading as _th
+    from ..services import p2_tools_service
+
+    with p2_tools_service._SCHED_LOCK:
+        items = p2_tools_service._load_schedules()
+        if not any(x["id"] == task_id for x in items):
+            raise HTTPException(404, f"定时任务不存在: {task_id}")
+        if task_id in p2_tools_service._RUNNING_SCHED_IDS:
+            return {"ok": True, "status": "already_running", "message": "任务正在执行中"}
+    _th.Thread(target=p2_tools_service._execute_scheduled_item, args=(task_id,), daemon=True).start()
+    return {"ok": True, "status": "started", "message": f"已在后台启动任务 {task_id}"}
+
+
+@router.delete("/schedules/{task_id}")
+def delete_schedule_api(task_id: str, db: Session = Depends(get_db)):
+    from ..services import p2_tools_service
+
+    out = p2_tools_service.schedule_task(db, None, action="delete", task_id=task_id)
+    if not out.startswith("[schedule_task]"):
+        raise HTTPException(404, out)
+    return {"ok": True, "message": out}
+
 
 @router.get("/files/{run_key}")
 def list_files(run_key: str):
@@ -2076,9 +2454,89 @@ def list_files(run_key: str):
     return list_run_files(run_key)
 
 
+_UPLOAD_ALLOWED_EXTS = {
+    ".docx", ".xlsx", ".pdf", ".csv", ".tsv", ".txt", ".md", ".markdown",
+    ".json", ".log", ".yaml", ".yml", ".xml", ".html", ".htm", ".py", ".sql", ".zip",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+}
+_UPLOAD_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+
+
+@router.post("/files/upload")
+async def upload_chat_file(
+    file: UploadFile = File(...),
+    run_key: str = Form(""),
+    db: Session = Depends(get_db),
+):
+    """聊天输入框附件上传通道（文档/表格/代码/图片），落 outputs/<run_key>/ 供 file_read 与 code_execute 直接读取。"""
+    import os as _os
+    import secrets as _secrets
+    import time as _time
+    from ..services.artifact_files import run_output_dir
+    from ..services.audit_service import audit
+
+    raw_name = _os.path.basename((file.filename or "").strip().replace("\\", "/"))
+    if not raw_name or raw_name in (".", "..") or raw_name.startswith("."):
+        raise HTTPException(400, "非法文件名")
+    if len(raw_name) > 128:
+        stem, dot, ext_s = raw_name.rpartition(".")
+        raw_name = (stem[:100] + "." + ext_s[:16]) if dot else raw_name[:120]
+
+    ext = ("." + raw_name.rsplit(".", 1)[-1].lower()) if "." in raw_name else ""
+    if ext not in _UPLOAD_ALLOWED_EXTS:
+        raise HTTPException(
+            422,
+            f"不支持的文件类型: {ext or '(无扩展名)'}。支持常见文档/表格/代码与图片（png/jpg/webp/gif 等）",
+        )
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "上传文件不能为空")
+    if len(data) > _UPLOAD_MAX_BYTES:
+        raise HTTPException(413, f"文件过大（{len(data)} bytes），单文件上限 20MB")
+
+    rk = (run_key or "").strip()
+    if rk and (".." in rk or "/" in rk or "\\" in rk):
+        raise HTTPException(400, "非法 run_key")
+    if not rk:
+        rk = f"upload-{int(_time.time() * 1000)}-{_secrets.token_hex(2)}"
+
+    out_dir = run_output_dir(rk)
+    target = (out_dir / raw_name).resolve()
+    if not str(target).startswith(str(out_dir.resolve()) + _os.sep):
+        raise HTTPException(400, "文件路径越界")
+    target.write_bytes(data)
+
+    kind = "image" if ext in _UPLOAD_IMAGE_EXTS else "document"
+    url = f"/files/{rk}/{raw_name}"
+    try:
+        audit(
+            db,
+            actor="user",
+            action="chat_file_upload",
+            resource=f"{rk}/{raw_name}",
+            detail={"size": len(data), "kind": kind},
+        )
+        db.commit()
+    except Exception:
+        pass
+
+    return {
+        "run_key": rk,
+        "name": raw_name,
+        "path": f"{rk}/{raw_name}",
+        "size": len(data),
+        "kind": kind,
+        "mime": file.content_type or "",
+        "download_url": url,
+        "preview_url": f"{url}?inline=1" if kind == "image" else url,
+    }
+
+
 @router.get("/files/{run_key}/{filename}")
-def download_file(run_key: str, filename: str):
-    """下载交付文件（防路径穿越：仅允许 outputs/<run_key>/ 下的普通文件）。"""
+def download_file(run_key: str, filename: str, inline: bool = False):
+    """下载或内联预览交付/上传文件（防路径穿越：仅允许 outputs/<run_key>/ 下的普通文件）。"""
     from fastapi.responses import FileResponse
     from ..services.artifact_files import run_output_dir
 
@@ -2092,6 +2550,267 @@ def download_file(run_key: str, filename: str):
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".pdf": "application/pdf",
         ".json": "application/json",
-        ".txt": "text/plain",
+        ".txt": "text/plain; charset=utf-8",
+        ".md": "text/markdown; charset=utf-8",
+        ".csv": "text/csv; charset=utf-8",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
     }.get(suffix, "application/octet-stream")
+    if inline:
+        return FileResponse(str(target), media_type=media, content_disposition_type="inline")
     return FileResponse(str(target), filename=target.name, media_type=media)
+
+
+# ══ 本地工具市场 & 对外 MCP Server 网关 ══
+
+class LocalToolIn(BaseModel):
+    name: str
+    title: str = ""
+    description: str = ""
+    category: str = ""
+    kind: str = "python"  # python | http
+    parameters: dict = Field(default_factory=lambda: {"type": "object", "properties": {}})
+    code: str | None = None
+    http_config: dict | None = None
+    enabled: bool = True
+    mount_orchestrator: bool = True
+    expose_mcp: bool = False
+    risk_level: str = "safe"
+
+
+class LocalToolUpdateIn(BaseModel):
+    title: str = ""
+    description: str = ""
+    category: str = ""
+    kind: str = ""
+    parameters: dict | None = None
+    code: str | None = None
+    http_config: dict | None = None
+    enabled: bool | None = None
+    mount_orchestrator: bool | None = None
+    expose_mcp: bool | None = None
+    risk_level: str = ""
+
+
+class LocalToolFlagsIn(BaseModel):
+    enabled: bool | None = None
+    mount_orchestrator: bool | None = None
+    expose_mcp: bool | None = None
+
+
+class LocalToolTestIn(BaseModel):
+    args: dict = Field(default_factory=dict)
+
+
+class MCPServerConfigIn(BaseModel):
+    enabled: bool | None = None
+    require_auth: bool | None = None
+    server_name: str | None = None
+    rotate_token: bool = False
+    expose_platform_tools: bool | None = None
+
+
+@router.get("/local-tools")
+def local_tools_overview(db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    return local_tool_service.get_market_overview(db)
+
+
+@router.post("/local-tools")
+def local_tools_create(body: LocalToolIn, db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    try:
+        res = local_tool_service.save_local_tool(
+            db, name=body.name, title=body.title, description=body.description,
+            category=body.category, kind=body.kind, parameters=body.parameters,
+            code=body.code, http_config=body.http_config, enabled=body.enabled,
+            mount_orchestrator=body.mount_orchestrator, expose_mcp=body.expose_mcp,
+            risk_level=body.risk_level, create_only=True,
+        )
+    except ValueError as exc:
+        msg_str = str(exc)
+        raise HTTPException(409 if "已存在" in msg_str else 422, msg_str)
+    audit(db, "local_tool.create", target=f"tool:{body.name}", detail={"kind": body.kind})
+    db.commit()
+    return res
+
+
+@router.get("/local-tools/mcp-server/config")
+def mcp_server_get_config(db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    return local_tool_service.get_mcp_server_config(db)
+
+
+@router.put("/local-tools/mcp-server/config")
+def mcp_server_update_config(body: MCPServerConfigIn, db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    cfg = local_tool_service.update_mcp_server_config(
+        enabled=body.enabled,
+        require_auth=body.require_auth,
+        server_name=body.server_name,
+        rotate_token=body.rotate_token,
+        expose_platform_tools=body.expose_platform_tools,
+    )
+    audit(db, "mcp_server.config", target="mcp_server", detail={"enabled": cfg["enabled"], "require_auth": cfg["require_auth"], "rotated": body.rotate_token})
+    db.commit()
+    return cfg
+
+
+@router.post("/local-tools/mcp-server/self-test")
+def mcp_server_self_test(db: Session = Depends(get_db)):
+    """使用标准 MCPClient 对本平台 /mcp-server/http 发起真实 initialize + tools/list 握手自检。"""
+    import time as _time
+    from ..services import local_tool_service
+    from ..services.mcp_client import MCPClient
+
+    cfg = local_tool_service.get_mcp_server_config(db)
+    if not cfg.get("enabled", True):
+        return {"ok": False, "error": "MCP Server 当前处于停用状态"}
+    headers = {"Authorization": f"Bearer {cfg['auth_token']}"} if cfg.get("require_auth", True) else {}
+    t0 = _time.perf_counter()
+    client = MCPClient("http", endpoint="http://127.0.0.1:8000/mcp-server/http", timeout=8, headers=headers)
+    try:
+        init_res = client.initialize()
+        tools = client.list_tools()
+        ms = int((_time.perf_counter() - t0) * 1000)
+        return {
+            "ok": True,
+            "latency_ms": ms,
+            "protocol_version": init_res.get("protocolVersion", ""),
+            "server_info": init_res.get("serverInfo", {}),
+            "exposed_count": len(tools),
+            "exposed_tools": [t.get("name") for t in tools],
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        client.close()
+
+
+@router.get("/local-tools/{name}")
+def local_tools_detail(name: str, db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    detail = local_tool_service.get_tool_detail(db, name)
+    if not detail:
+        raise HTTPException(404, f"本地工具不存在: {name}")
+    return detail
+
+
+@router.put("/local-tools/{name}")
+def local_tools_update(name: str, body: LocalToolUpdateIn, db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    try:
+        res = local_tool_service.save_local_tool(
+            db, name=name, title=body.title, description=body.description,
+            category=body.category, kind=body.kind, parameters=body.parameters,
+            code=body.code, http_config=body.http_config, enabled=body.enabled,
+            mount_orchestrator=body.mount_orchestrator, expose_mcp=body.expose_mcp,
+            risk_level=body.risk_level, create_only=False,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    audit(db, "local_tool.update", target=f"tool:{name}")
+    db.commit()
+    return res
+
+
+@router.patch("/local-tools/{name}/flags")
+def local_tools_flags(name: str, body: LocalToolFlagsIn, db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    try:
+        res = local_tool_service.set_tool_flags(
+            db, name,
+            enabled=body.enabled,
+            mount_orchestrator=body.mount_orchestrator,
+            expose_mcp=body.expose_mcp,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    audit(db, "local_tool.flags", target=f"tool:{name}", detail={
+        "enabled": res["enabled"],
+        "mount_orchestrator": res["mount_orchestrator"],
+        "expose_mcp": res["expose_mcp"],
+    })
+    db.commit()
+    return res
+
+
+@router.delete("/local-tools/{name}")
+def local_tools_delete(name: str, db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    detail = local_tool_service.get_tool_detail(db, name)
+    if not detail:
+        raise HTTPException(404, f"本地工具不存在: {name}")
+    if detail.get("source") != "local":
+        raise HTTPException(400, "系统内置工具不支持删除，可使用开关停用")
+    local_tool_service.delete_local_tool(name)
+    audit(db, "local_tool.delete", target=f"tool:{name}")
+    db.commit()
+    return {"ok": True, "name": name}
+
+
+@router.post("/local-tools/{name}/test")
+def local_tools_test(name: str, body: LocalToolTestIn, db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    return local_tool_service.test_invoke_tool(db, name, body.args)
+
+
+@router.get("/mcp-server/http")
+def mcp_server_http_info(db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    cfg = local_tool_service.get_mcp_server_config(db)
+    exposed = [t["name"] for t in local_tool_service.list_all_local_tools(db) if t["enabled"] and t["expose_mcp"]]
+    return {
+        "name": cfg.get("server_name", "agent-wokplat-local"),
+        "version": cfg.get("server_version", "1.0.0"),
+        "protocolVersion": cfg.get("protocol_version", "2024-11-05"),
+        "transport": "streamable-http",
+        "enabled": bool(cfg.get("enabled", True)),
+        "require_auth": bool(cfg.get("require_auth", True)),
+        "exposed_tools": exposed,
+    }
+
+
+@router.post("/mcp-server/http")
+async def mcp_server_http_rpc(request: Request, db: Session = Depends(get_db)):
+    from ..services import local_tool_service
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return Response(
+            content='{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}',
+            status_code=400,
+            media_type="application/json",
+        )
+    if not isinstance(payload, dict):
+        return Response(
+            content='{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}',
+            status_code=400,
+            media_type="application/json",
+        )
+    status_code, resp_body = local_tool_service.handle_mcp_rpc(
+        db,
+        payload,
+        auth_header=request.headers.get("authorization", ""),
+        query_token=request.query_params.get("token", ""),
+    )
+    return Response(
+        content=json.dumps(resp_body, ensure_ascii=False),
+        status_code=status_code,
+        media_type="application/json",
+    )

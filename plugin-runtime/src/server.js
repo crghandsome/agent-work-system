@@ -112,12 +112,20 @@ function listenersFor(host, names) {
 function buildPreState(context, agentScope) {
   return {
     user_input: String(context.user_input || ''),
+    raw_user_input: String(context.raw_user_input || context.user_input || ''),
+    zone_d_user_view: String(context.zone_d_user_view || ''),
+    zone_d_rag_view: String(context.zone_d_rag_view || ''),
+    zone_d_stats: context.zone_d_stats && typeof context.zone_d_stats === 'object' ? { ...context.zone_d_stats } : {},
+    zone_d_budget: Number(context.zone_d_budget || 0),
+    active_model: String(context.model || context.active_model || ''),
     agent_id: String(context.agent_id || ''),
     session_key: String(context.session_key || agentScope),
     intent: context.intent && typeof context.intent === 'object' ? { ...context.intent } : {},
     memory: Array.isArray(context.memory) ? [...context.memory] : [],
     retrieved_chunks: Array.isArray(context.retrieved_chunks) ? [...context.retrieved_chunks] : [],
     injected_system: String(context.injected_system || ''),
+    history_input: Array.isArray(context.history_input) ? context.history_input : [],
+    hot_history: Array.isArray(context.hot_history) ? context.hot_history : null,
     skip_rag: Boolean(context.skip_rag),
     rag_top_k: context.rag_top_k || null,
     compressed: Boolean(context.compressed),
@@ -131,6 +139,7 @@ function mergePrePatch(state, nextState, pluginResult) {
   if (nextState.intent && typeof nextState.intent === 'object') state.intent = nextState.intent;
   if (Array.isArray(nextState.memory)) state.memory = nextState.memory;
   if (Array.isArray(nextState.retrieved_chunks)) state.retrieved_chunks = nextState.retrieved_chunks;
+  if (Array.isArray(nextState.hot_history)) state.hot_history = nextState.hot_history;
   if (typeof nextState.skip_rag === 'boolean') state.skip_rag = nextState.skip_rag;
   if (nextState.skipRag !== undefined) state.skip_rag = Boolean(nextState.skipRag);
   if (Number.isFinite(Number(nextState.rag_top_k)) && Number(nextState.rag_top_k) > 0) {
@@ -141,6 +150,18 @@ function mergePrePatch(state, nextState, pluginResult) {
   }
   if (typeof nextState.compressed === 'boolean') state.compressed = nextState.compressed;
   if (typeof nextState._intent_done === 'boolean') state._intent_done = nextState._intent_done;
+  if (typeof nextState.raw_user_input === 'string' && nextState.raw_user_input) {
+    state.raw_user_input = nextState.raw_user_input;
+  }
+  if (typeof nextState.zone_d_user_view === 'string' && nextState.zone_d_user_view !== state.zone_d_user_view) {
+    state.zone_d_user_view = nextState.zone_d_user_view;
+  }
+  if (typeof nextState.zone_d_rag_view === 'string' && nextState.zone_d_rag_view !== state.zone_d_rag_view) {
+    state.zone_d_rag_view = nextState.zone_d_rag_view;
+  }
+  if (nextState.zone_d_stats && typeof nextState.zone_d_stats === 'object' && Object.keys(nextState.zone_d_stats).length) {
+    state.zone_d_stats = nextState.zone_d_stats;
+  }
   if (typeof nextState.injected_system === 'string' && nextState.injected_system !== state.injected_system) {
     state.injected_system = nextState.injected_system;
   }
@@ -271,6 +292,7 @@ async function handleHook({ agent_scope = 'default', plugins = [], hook = 'befor
     let observation = String(hook_data.observation || '');
     let block = false;
     let blockMessage = '';
+    const ctxCopy = context && typeof context === 'object' ? { ...context } : {};
 
     for (const m of mounts) {
       if (m.status !== 'active' || !m.host) continue;
@@ -280,13 +302,19 @@ async function handleHook({ agent_scope = 'default', plugins = [], hook = 'befor
           tool: toolName,
           args,
           observation,
-          context,
+          context: ctxCopy,
           block: false,
           block_message: '',
         });
         if (typeof res.observation === 'string') observation = res.observation;
+        if (res.zone_d_stats && typeof res.zone_d_stats === 'object') {
+          ctxCopy.zone_d_stats = res.zone_d_stats;
+        }
         const tOut = { hook: 'after_tool', tool: toolName };
         if (res.redacted_count) tOut.redacted_count = res.redacted_count;
+        if (res.plugin_trace && typeof res.plugin_trace === 'object') {
+          Object.assign(tOut, res.plugin_trace);
+        }
         if (res.block) {
           block = true;
           blockMessage = String(res.block_message || '工具返回结果触发安全策略拦截');
@@ -298,14 +326,14 @@ async function handleHook({ agent_scope = 'default', plugins = [], hook = 'befor
       const obsListeners = listenersFor(m.host, ['tools/result']);
       for (const fn of obsListeners) {
         try {
-          await fn({ tool: toolName, args, observation, block, context });
+          await fn({ tool: toolName, args, observation, block, context: ctxCopy });
         } catch (err) {
           console.error(`[plugin:${m.key}] tools/result error:`, err);
         }
       }
       if (block) break;
     }
-    return { block, block_message: blockMessage, observation, traces };
+    return { block, block_message: blockMessage, observation, zone_d_stats: ctxCopy.zone_d_stats || null, traces };
   }
 
   if (hook === 'after_llm') {
@@ -320,6 +348,8 @@ async function handleHook({ agent_scope = 'default', plugins = [], hook = 'befor
         const res = await runWaterfall(afterLlm, {
           answer,
           user_input: String(context.user_input || ''),
+          tool_digest: Array.isArray(hook_data.tool_digest) ? hook_data.tool_digest : [],
+          model: String(hook_data.model || context.model || ''),
           context,
           block: false,
           block_message: '',
@@ -328,6 +358,13 @@ async function handleHook({ agent_scope = 'default', plugins = [], hook = 'befor
         const tOut = { hook: 'after_llm' };
         if (res.redacted_count) tOut.redacted_count = res.redacted_count;
         if (res.saved !== undefined) tOut.saved = res.saved;
+        if (res.total_stored !== undefined) tOut.total_stored = res.total_stored;
+        if (res.facts_saved !== undefined) tOut.facts_saved = res.facts_saved;
+        if (res.deduped !== undefined) tOut.deduped = res.deduped;
+        if (res.mode !== undefined) tOut.mode = res.mode;
+        if (res.plugin_trace && typeof res.plugin_trace === 'object') {
+          Object.assign(tOut, res.plugin_trace);
+        }
         if (res.block) {
           block = true;
           blockMessage = String(res.block_message || '回答触发安全策略拦截');

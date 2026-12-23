@@ -66,7 +66,7 @@ with sync_playwright() as p:
     print("✓ 插件可卸载")
 
     # 6. 内置插件也有卸载按钮（所有插件都可卸载）
-    bi = pg.locator('.pl-card[data-key="memory_simple"]')
+    bi = pg.locator('.pl-card[data-key="memory_short_term"]')
     assert bi.locator(".pl-act", has_text="卸载").count() == 1
     print("✓ 内置插件也有卸载按钮")
 

@@ -17,7 +17,7 @@ import time
 
 from sqlalchemy.orm import Session
 
-from ..models import Agent, AgentRun, Skill, new_id
+from ..models import Agent, AgentRun, Skill, new_id, utcnow
 from ..plugins.builtin import PLUGIN_REGISTRY, PluginContext, WorkflowRunner
 from . import rag_service, plugin_runner
 from .audit_service import record_usage
@@ -89,12 +89,21 @@ def resolve_agent_mounted_plugins(db, agent: Agent | None) -> list[dict]:
 def _context_payload(ctx, agent_scope: str) -> dict:
     return {
         "user_input": getattr(ctx, "user_input", ""),
+        "raw_user_input": getattr(ctx, "raw_user_input", "") or getattr(ctx, "user_input", ""),
+        "zone_d_user_view": getattr(ctx, "zone_d_user_view", "") or "",
+        "zone_d_rag_view": getattr(ctx, "zone_d_rag_view", "") or "",
+        "zone_d_stats": dict(getattr(ctx, "zone_d_stats", None) or {}),
+        "zone_d_budget": int(getattr(ctx, "zone_d_budget", 0) or 0),
         "agent_id": getattr(ctx, "agent_id", ""),
         "session_key": getattr(ctx, "session_key", "") or agent_scope,
         "intent": getattr(ctx, "intent", {}) or {},
         "memory": list(getattr(ctx, "memory", []) or []),
         "retrieved_chunks": list(getattr(ctx, "retrieved_chunks", []) or []),
         "injected_system": getattr(ctx, "injected_system", "") or "",
+        "history_input": list(getattr(ctx, "history_input", []) or []),
+        "hot_history": getattr(ctx, "hot_history", None),
+        "tool_digest": list(getattr(ctx, "tool_digest", []) or []),
+        "model": str(getattr(ctx, "active_model", "") or ""),
         "skip_rag": bool(getattr(ctx, "skip_rag", False)),
         "rag_top_k": getattr(ctx, "rag_top_k", None),
         "compressed": bool(getattr(ctx, "compressed", False)),
@@ -111,6 +120,8 @@ def _apply_node_context_result(ctx, res: dict) -> None:
         ctx.retrieved_chunks = res["retrieved_chunks"]
     if isinstance(res.get("injected_system"), str):
         ctx.injected_system = res["injected_system"]
+    if isinstance(res.get("hot_history"), list):
+        ctx.hot_history = res["hot_history"]
     if isinstance(res.get("skip_rag"), bool):
         ctx.skip_rag = res["skip_rag"]
     if res.get("rag_top_k"):
@@ -119,6 +130,14 @@ def _apply_node_context_result(ctx, res: dict) -> None:
         ctx.compressed = res["compressed"]
     if isinstance(res.get("_intent_done"), bool):
         ctx._intent_done = res["_intent_done"]
+    if isinstance(res.get("raw_user_input"), str) and res["raw_user_input"]:
+        ctx.raw_user_input = res["raw_user_input"]
+    if isinstance(res.get("zone_d_user_view"), str) and res["zone_d_user_view"]:
+        ctx.zone_d_user_view = res["zone_d_user_view"]
+    if isinstance(res.get("zone_d_rag_view"), str) and res["zone_d_rag_view"]:
+        ctx.zone_d_rag_view = res["zone_d_rag_view"]
+    if isinstance(res.get("zone_d_stats"), dict) and res["zone_d_stats"]:
+        ctx.zone_d_stats = res["zone_d_stats"]
 
 
 def _apply_plugin(db, key: str, ctx, agent: Agent | None = None, *,
@@ -129,7 +148,7 @@ def _apply_plugin(db, key: str, ctx, agent: Agent | None = None, *,
     if not enabled:
         return {"skipped": True, "reason": f"插件 {key} 已停用"}, key in PLUGIN_REGISTRY
 
-    if hook in ("before_rag", "after_rag", "before_llm") and _has_cordis_bundle(key):
+    if hook in ("before_rag", "after_rag", "before_llm", "after_llm") and _has_cordis_bundle(key):
         try:
             from . import plugin_runtime_client
 
@@ -139,10 +158,13 @@ def _apply_plugin(db, key: str, ctx, agent: Agent | None = None, *,
                 [{"key": key, "slot": slot or key, "config": cfg}],
                 hook,
                 context=_context_payload(ctx, scope),
+                hook_data=hook_data or {},
             )
             _apply_node_context_result(ctx, res)
             tr_res = dict((res.get("traces") or [{}])[0].get("result") or {})
             tr_res["runtime"] = "dsh-cordis-node"
+            if hook == "after_llm" and isinstance(res.get("answer"), str):
+                tr_res["answer"] = res["answer"]
             if res.get("block"):
                 tr_res["block"] = True
                 tr_res["block_message"] = str(res.get("block_message") or "请求已被安全插件拦截")
@@ -153,6 +175,10 @@ def _apply_plugin(db, key: str, ctx, agent: Agent | None = None, *,
     if key in PLUGIN_REGISTRY:
         if hook == "before_llm":
             return PLUGIN_REGISTRY[key].apply(ctx, cfg), True
+        if hook == "after_llm" and hasattr(PLUGIN_REGISTRY[key], "after_run"):
+            if isinstance((hook_data or {}).get("tool_digest"), list):
+                ctx.tool_digest = list((hook_data or {}).get("tool_digest") or [])
+            return PLUGIN_REGISTRY[key].after_run(ctx, str((hook_data or {}).get("answer") or ""), cfg), True
         return {"skipped": True, "hook": hook}, True
     p = plugin_runner.resolve(db, key)
     if p:
@@ -192,8 +218,26 @@ def _py_exec_fallback(db, agent: Agent, ctx, items: list[dict], *, hook: str,
 
         if key in PLUGIN_REGISTRY:
             plugin_obj = PLUGIN_REGISTRY[key]
+            if hook == "after_tool" and hasattr(plugin_obj, "after_tool"):
+                try:
+                    res = plugin_obj.after_tool(
+                        ctx,
+                        str(state.get("tool") or ""),
+                        state.get("args") or {},
+                        str(state.get("observation") or ""),
+                        cfg,
+                    )
+                    if isinstance(res.get("observation"), str):
+                        state["observation"] = res["observation"]
+                    if not res.get("skipped"):
+                        traces.append({"stage": stage, "plugin": key, "slot": slot, "result": res.get("plugin_trace") or res})
+                except Exception as exc:
+                    traces.append({"stage": stage, "plugin": key, "slot": slot, "error": str(exc)})
+                continue
             if hook == "after_llm" and hasattr(plugin_obj, "after_run"):
                 try:
+                    if isinstance(state.get("tool_digest"), list):
+                        ctx.tool_digest = list(state.get("tool_digest") or [])
                     res = plugin_obj.after_run(ctx, str(state.get("answer") or ""), cfg)
                     traces.append({"stage": stage, "plugin": key, "slot": slot, "result": res})
                 except Exception as exc:
@@ -214,6 +258,8 @@ def _py_exec_fallback(db, agent: Agent, ctx, items: list[dict], *, hook: str,
                 state["args"] = res["args"]
             if hook == "after_tool" and isinstance(res.get("observation"), str):
                 state["observation"] = res["observation"]
+            if hook == "after_tool" and isinstance(res.get("zone_d_stats"), dict) and res["zone_d_stats"]:
+                ctx.zone_d_stats = res["zone_d_stats"]
             if hook == "after_llm" and isinstance(res.get("answer"), str):
                 state["answer"] = res["answer"]
             if res.get("block"):
@@ -271,6 +317,7 @@ def run_pre_llm_pipeline(
       4. agent/pre-step (before_llm) — 由注册了 `agent/pre-step` 或 `systemPrompt.section` 的插件自决定执行
     """
     mounted = resolve_agent_mounted_plugins(db, agent)
+    mounted.sort(key=lambda m: 1 if m.get("key") == "compress_zone_d" else 0)
     cordis_mounted = [m for m in mounted if _has_cordis_bundle(m["key"])]
     py_mounted = [m for m in mounted if not _has_cordis_bundle(m["key"])]
     traces: list[dict] = []
@@ -331,7 +378,7 @@ def run_pre_llm_pipeline(
                 cordis_alive = False
                 py_mounted = mounted
         if not cordis_alive or py_mounted:
-            py_comp = [m for m in py_mounted if _effective_ep(m["key"]) == "ContextCompressor"]
+            py_comp = [m for m in py_mounted if _effective_ep(m["key"]) == "ContextCompressor" and m["key"] != "compress_zone_d"]
             st3, tr3 = _py_exec_fallback(db, agent, ctx, py_comp, hook="before_llm", stage_label="rag/after")
             traces.extend(tr3)
             if st3.get("block"):
@@ -351,7 +398,7 @@ def run_pre_llm_pipeline(
 
     if not cordis_alive or py_mounted:
         handled = {"IntentRecognizer", "ContextCompressor"}
-        py_rest = [m for m in py_mounted if _effective_ep(m["key"]) not in handled]
+        py_rest = [m for m in py_mounted if _effective_ep(m["key"]) not in handled or m["key"] == "compress_zone_d"]
         st4, tr4 = _py_exec_fallback(db, agent, ctx, py_rest, hook="before_llm", stage_label="agent/pre-step")
         traces.extend(tr4)
         if st4.get("block"):
@@ -370,6 +417,7 @@ def run_lifecycle_hook(db, agent: Agent, ctx: PluginContext, hook: str,
     traces: list[dict] = []
 
     mounted = resolve_agent_mounted_plugins(db, agent)
+    mounted.sort(key=lambda m: 1 if m.get("key") == "compress_zone_d" else 0)
     cordis_mounted = [m for m in mounted if _has_cordis_bundle(m["key"])]
     py_mounted = [m for m in mounted if not _has_cordis_bundle(m["key"])]
 
@@ -389,6 +437,8 @@ def run_lifecycle_hook(db, agent: Agent, ctx: PluginContext, hook: str,
                 state["args"] = res["args"]
             if hook == "after_tool" and isinstance(res.get("observation"), str):
                 state["observation"] = res["observation"]
+            if hook == "after_tool" and isinstance(res.get("zone_d_stats"), dict) and res["zone_d_stats"]:
+                ctx.zone_d_stats = res["zone_d_stats"]
             if hook == "after_llm" and isinstance(res.get("answer"), str):
                 state["answer"] = res["answer"]
             for tr in (res.get("traces") or []):
@@ -442,7 +492,9 @@ def run_agent(
     on_event=None,
     history: list[dict] | None = None,
     model: str = "",
+    session_id: str = "",
 ) -> AgentRun:
+    t_run = time.perf_counter()
     run = AgentRun(id=new_id("run"), agent_id=agent.id, agent_version=agent.version, input_text=input_text)
     db.add(run)
     db.flush()
@@ -454,21 +506,45 @@ def run_agent(
     if _pc.get("_agent_mode") != "legacy":
         from . import agent_loop
 
-        result = agent_loop.run_agent_loop(
-            db, agent, input_text, on_event=on_event, history=history, model_override=model,
-        )
-        run.output_text = result["answer"]
-        run.status = result["status"]
-        run.steps = result["steps"]
-        run.files = result.get("files", [])
-        run.token_usage = {}
-        run.finished_at = run.created_at
-        db.flush()
-        return run
+        try:
+            result = agent_loop.run_agent_loop(
+                db, agent, input_text, on_event=on_event, history=history,
+                model_override=model, session_id=session_id,
+            )
+            run.output_text = result["answer"]
+            run.status = result["status"]
+            run.steps = result["steps"]
+            run.files = result.get("files", [])
+            ctx_u = result.get("context_usage") or {}
+            used_model = (ctx_u.get("model") if isinstance(ctx_u, dict) else "") or model or agent.model or ""
+            run.token_usage = {
+                "source": "playground",
+                "model": used_model,
+                "duration_ms": _ms(t_run),
+                **({"context_usage": ctx_u} if ctx_u else {}),
+            }
+            if result.get("error"):
+                run.error = str(result.get("error"))
+            run.finished_at = utcnow()
+            db.flush()
+            return run
+        except Exception as exc:
+            run.status = "failed"
+            run.error = f"{type(exc).__name__}: {exc}"
+            run.token_usage = {"source": "playground", "model": model or agent.model or "", "duration_ms": _ms(t_run)}
+            run.finished_at = utcnow()
+            db.flush()
+            raise
 
     steps_trace: list[dict] = []
     usage_total = {"input_tokens": 0, "output_tokens": 0}
-    ctx = PluginContext(session_key=f"{agent.name}:{run.id}", user_input=input_text, agent_id=agent.id, run_id=run.id)
+    ctx = PluginContext(
+        session_key=f"{agent.name}:{session_id or run.id}",
+        user_input=input_text,
+        agent_id=agent.id,
+        run_id=run.id,
+        history_input=list(history or []),
+    )
 
     try:
         wf_errors = WorkflowRunner.validate(agent.workflow or {})
@@ -503,9 +579,14 @@ def run_agent(
         run.error = f"{type(exc).__name__}: {exc}"
 
     run.steps = steps_trace
-    run.token_usage = usage_total
+    run.token_usage = {
+        **usage_total,
+        "source": "playground",
+        "model": model or agent.model or "",
+        "duration_ms": _ms(t_run),
+    }
     if run.status != "running":
-        run.finished_at = run.created_at
+        run.finished_at = utcnow()
     record_usage(db, f"agent:{agent.name}@{agent.version}", "run", input_tokens=usage_total["input_tokens"],
                  output_tokens=usage_total["output_tokens"])
     db.flush()

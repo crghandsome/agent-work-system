@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     qdrant_port: int = 26334
     qdrant_collection: str = "aws_chunks"
 
+    # Neo4j（长期记忆本体图谱 + 原生 HNSW 向量索引）
+    neo4j_uri: str = "bolt://localhost:27687"
+    neo4j_user: str = "neo4j"
+    neo4j_password: str = "aws_neo4j_7k4m8x"
+    neo4j_database: str = "neo4j"
+
     # LLM（Anthropic / OpenAI 兼容 API）
     anthropic_base_url: str = ""
     anthropic_auth_token: str = ""
@@ -48,6 +54,12 @@ class Settings(BaseSettings):
 
     # Node.js Cordis 插件运行时 Sidecar
     plugin_runtime_url: str = "http://plugin-runtime:8095"
+
+    # 独立代码执行沙箱 Sidecar（internal 隔离网络）
+    sandbox_enabled: bool = True
+    sandbox_provider: str = "local_docker"
+    sandbox_url: str = "http://code-sandbox:8096"
+    sandbox_timeout: int = 30
 
     # Runtime
     run_max_steps: int = 8

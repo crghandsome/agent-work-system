@@ -35,7 +35,7 @@ function normalizeInjectSpec(rawInject) {
 }
 
 function safeSegment(raw, fallback = 'default') {
-  const s = String(raw || '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  const s = String(raw || '').replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, '_').slice(0, 80);
   return s && s !== '.' && s !== '..' ? s : fallback;
 }
 
@@ -74,7 +74,17 @@ function createScopedStorage(storageDir, agentScope, pluginKey) {
   const writeJson = (key, value) => {
     const p = resolveKeyPath(key);
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(value, null, 2), 'utf-8');
+    const payload = JSON.stringify(value, null, 2);
+    const tmp = `${p}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+    try {
+      fs.writeFileSync(tmp, payload, 'utf-8');
+      fs.renameSync(tmp, p);
+    } catch {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {}
+      fs.writeFileSync(p, payload, 'utf-8');
+    }
     return true;
   };
 

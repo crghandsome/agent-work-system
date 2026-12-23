@@ -15,6 +15,7 @@ LLM 通过结构化 JSON 决策：
 from __future__ import annotations
 
 import json
+import re
 
 from sqlalchemy.orm import Session
 
@@ -34,7 +35,7 @@ LOOP_SYSTEM = """你是一个能自主使用工具的 Agent。你可以调用工
    {{"thought":"...", "action":"final", "answer":"给用户的最终回答"}}
 
 严格输出一个 JSON 对象，不要 markdown 代码块，不要其它文字。
-用户目标：{goal}
+请结合对话末尾的最新用户消息完成目标。
 """
 
 
@@ -90,7 +91,10 @@ def _decide(db, system: str, messages: list[dict], model: str = "", emit=None) -
         return None
 
 
-def _prepare_plugin_context(db, agent, goal: str) -> tuple[str, list[dict], object]:
+def _prepare_plugin_context(
+    db, agent, goal: str, *, session_key: str = "", history_input: list[dict] | None = None,
+    active_model: str = "",
+) -> tuple[str, list[dict], object]:
     """执行 Agent 挂载插件注册的前置 Cordis 生命周期钩子，产出注入 ReAct 的基础能力上下文。
 
     插件何时执行完全由自身注册的钩子（rag/before, rag/after, agent/pre-step, systemPrompt.section）决定。
@@ -98,8 +102,14 @@ def _prepare_plugin_context(db, agent, goal: str) -> tuple[str, list[dict], obje
     from ..plugins.builtin import PluginContext
     from .run_service import run_pre_llm_pipeline
 
-    ctx = PluginContext(session_key=f"{agent.name}:loop", user_input=goal,
-                        agent_id=agent.id, run_id="")
+    ctx = PluginContext(
+        session_key=session_key or f"{agent.name}:loop",
+        user_input=goal,
+        agent_id=agent.id,
+        run_id="",
+        history_input=list(history_input or []),
+        active_model=str(active_model or ""),
+    )
     traces = run_pre_llm_pipeline(db, agent, ctx, use_rag=True, force_rag=True)
 
     # 组装注入文本：意图 + 持久化记忆 + 检索（若已压缩则完整保留压缩结果）+ 插件策略指引
@@ -179,7 +189,7 @@ def _load_team_member_context(db: Session, agent) -> str:
 
 def run_agent_loop(
     db: Session, agent, goal: str, *, max_steps: int = 8, on_event=None,
-    history: list[dict] | None = None, model_override: str = "",
+    history: list[dict] | None = None, model_override: str = "", session_id: str = "",
 ) -> dict:
     """执行 ReAct 循环，返回 {answer, steps, status}。
 
@@ -194,198 +204,394 @@ def run_agent_loop(
                 on_event(ev)
             except Exception:
                 pass
-    tool_registry.init_builtin_tools()
-    tools_desc = "\n".join(
-        f"- {t['name']}: {t['description']} 参数: {json.dumps(t['parameters'], ensure_ascii=False)}"
-        for t in tool_registry.list_tools_for_agent(db, agent)
-    )
-    system = LOOP_SYSTEM.replace("{tools}", tools_desc).replace("{goal}", goal)
+    session_key = f"{agent.name}:{session_id or 'loop'}"
+    prev_session_key = tool_registry.get_active_session_key()
+    prev_emitter = tool_registry.get_active_event_emitter()
+    tool_registry.set_active_session_context(session_key)
+    tool_registry.set_active_event_emitter(emit)
+    try:
+        from . import zone_d_guard
+        from .run_service import resolve_agent_mounted_plugins, run_lifecycle_hook
 
-    # 身份强化 + 用户系统指令
-    identity = (
-        f"你是「{agent.name}」。职责：{agent.description or '见系统指令'}。\n"
-        "只处理职责范围内的事；严禁越界处理、严禁编造外部系统数据或退化成通用助手。"
-        "若收到的任务明显超出你的职责边界（例如向内部 PMO 专员查询黔薪保/高德等外部平台实时数据），"
-        "请立即通过 `final` 结束并输出以 `[OUT_OF_SCOPE]` 开头的简短拒答说明，交还主 Agent 处理。"
-    )
-    if agent.system_prompt:
-        identity += "\n\n" + agent.system_prompt
-    # 装配的 Skill 指令（作业指导书）——必须注入，否则 LLM 不知道该怎么做
-    skill_context = _load_skill_context(db, agent)
-    if skill_context:
-        identity += "\n\n" + skill_context
-    # 团队主理上下文：自动注入手下成员 Agent 的名称、职责与 Skill，支持自主 a2a_delegate 派发
-    team_context = _load_team_member_context(db, agent)
-    if team_context:
-        identity += "\n\n" + team_context
-    # 插件基础能力上下文（持久化记忆/意图路由/压缩/策略注入）——与自主工具调用叠加，不冲突
-    plugin_context, plugin_traces, plugin_ctx = _prepare_plugin_context(db, agent, goal)
-    if plugin_context:
-        identity += "\n\n### 插件提供的基础能力上下文（请据此回答）\n" + plugin_context
-    full_system = identity + "\n\n---\n\n" + system
+        tool_registry.init_builtin_tools()
+        tools_desc = "\n".join(
+            f"- {t['name']}: {t['description']} 参数: {json.dumps(t['parameters'], ensure_ascii=False)}"
+            for t in tool_registry.list_tools_for_agent(db, agent)
+        )
+        system_loop = LOOP_SYSTEM.replace("{tools}", tools_desc)
 
-    # 每个插件作为独立的前置步骤（step=阶段名，兼容原轨迹格式；index=序号）
-    steps = [{"step": t["stage"], "index": i, "thought": "", "action": t["stage"],
-              "action_args": {}, "observation": str(t.get("result") or t.get("error") or "")[:500],
-              "plugin": t.get("plugin", "")}
-             for i, t in enumerate(plugin_traces, 1)]
-    # 若 before_llm 插件直接拦截请求，不调用 LLM，立刻返回安全提示
-    if getattr(plugin_ctx, "_blocked", False):
-        msg_block = getattr(plugin_ctx, "_block_message", "请求已被安全插件拦截")
-        emit({"type": "content", "text": msg_block})
-        return {"answer": msg_block, "steps": steps, "status": "succeeded", "files": []}
-    # 多轮上下文：按配置保留历史（金鱼记忆的根因就是这里以前只发当前一句）
-    from ..config import get_settings
-    _limit = get_settings().llm_history_limit
-    _hist = [m for m in (history or []) if m.get("role") in ("user", "assistant") and m.get("content")]
-    if _limit > 0:
-        _hist = _hist[-_limit:]
-    messages = [*_hist, {"role": "user", "content": goal}]
-    answer, status = "", "failed"
-    delivered_files: list[dict] = []   # 本次运行交付的文件
-    call_counts: dict[str, int] = {}   # 工具调用次数（检测循环）
+        # Zone A（静态前缀）：身份强约束 + Agent system_prompt + Skill 指令 + 团队名录 + ReAct 工具定义
+        role_and_prompt = (
+            f"你是「{agent.name}」。职责：{agent.description or '见系统指令'}。\n"
+            "只处理职责范围内的事；严禁越界处理、严禁编造外部系统数据或退化成通用助手。"
+            "若收到的任务明显超出你的职责边界（例如向内部 PMO 专员查询黔薪保/高德等外部平台实时数据），"
+            "请立即通过 `final` 结束并输出以 `[OUT_OF_SCOPE]` 开头的简短拒答说明，交还主 Agent 处理。"
+        )
+        if agent.system_prompt:
+            role_and_prompt += "\n\n" + agent.system_prompt
+        skill_context = _load_skill_context(db, agent)
+        team_context = _load_team_member_context(db, agent)
+        identity_static = "\n\n".join(p for p in (role_and_prompt, skill_context, team_context) if p)
+        zone_a_text = identity_static + "\n\n---\n\n" + system_loop
+        zone_a_parts = {
+            "role_and_prompt": zone_d_guard.estimate_tokens(role_and_prompt),
+            "skills": zone_d_guard.estimate_tokens(skill_context),
+            "team": zone_d_guard.estimate_tokens(team_context),
+            "tools_schema": zone_d_guard.estimate_tokens(system_loop),
+        }
 
-    effective_model = (model_override or "").strip() or (agent.model or "")
-    for i in range(max_steps):
-        step_no = len(plugin_traces) + i + 1
-        decision = _decide(db, full_system, messages, model=effective_model, emit=emit)
-        if not decision:
-            # LLM 决策失败：降级用一次普通回答
-            raw, _, _ = ModelGateway(db).complete(identity, messages, model=effective_model)
-            answer = "" if "[mock-llm]" in raw else raw
-            status = "succeeded" if answer else "failed"
-            steps.append({"step": "fallback", "index": step_no, "thought": "",
-                          "action": "fallback", "action_args": {},
-                          "observation": "LLM未返回结构化决策，降级直答"})
-            break
+        effective_model = (model_override or "").strip() or (agent.model or "")
+        mounted_plugins = resolve_agent_mounted_plugins(db, agent)
+        zone_d_cfg = next((p["config"] for p in mounted_plugins if p["key"] == "compress_zone_d"), None)
+        zone_d_active = zone_d_cfg is not None
+        stm_active = any(p["key"] == "memory_short_term" for p in mounted_plugins)
 
-        thought = str(decision.get("thought", ""))
-        action = str(decision.get("action", ""))
-        step = {"step": action or "final", "index": step_no, "thought": thought,
-                "action": action, "action_args": decision.get("action_args", {})}
-        # 实时输出：每一步的思考
-        if thought:
-            emit({"type": "thought", "index": step_no, "text": thought})
+        _raw_hist = [m for m in (history or []) if m.get("role") in ("user", "assistant") and m.get("content")]
+        # 插件前置生命周期管线（rag/before -> rag -> rag/after -> agent/pre-step）
+        _plugin_context, plugin_traces, plugin_ctx = _prepare_plugin_context(
+            db, agent, goal, session_key=session_key, history_input=_raw_hist, active_model=effective_model,
+        )
 
-        if action == "final" or not action:
-            answer = str(decision.get("answer", ""))
-            if not answer:
-                # LLM 给了 decision 但没填 answer（网关异常时常见）：降级直答
-                raw, _, _ = ModelGateway(db).complete(identity, messages, model=agent.model or "")
-                answer = "" if "[mock-llm]" in raw else raw
-                step["action"] = "fallback"
-                step["observation"] = "LLM未给出答案，降级直答"
-            status = "succeeded" if answer else "failed"
-            steps.append(step)
-            if answer:
-                emit({"type": "content", "text": answer})
-            break
+        # Zone B（低频只追加入区）：短期记忆主题目录与插件长期规则，严禁混入单轮 RAG/用户输入
+        zone_b_parts: list[str] = []
+        if getattr(plugin_ctx, "injected_system", ""):
+            zone_b_parts.append(str(plugin_ctx.injected_system).strip())
+        if getattr(plugin_ctx, "memory", None) and "历史记忆（跨轮召回）" not in (getattr(plugin_ctx, "injected_system", "") or ""):
+            zone_b_parts.append("历史记忆（跨轮召回）：\n" + "\n".join(plugin_ctx.memory))
+        zone_b_text = "\n\n".join(p for p in zone_b_parts if p).strip()
+        full_system = zone_a_text + (f"\n\n### 短期记忆与插件策略指引\n{zone_b_text}" if zone_b_text else "")
+        fallback_system = identity_static + (f"\n\n### 短期记忆与插件策略指引\n{zone_b_text}" if zone_b_text else "")
 
-        args = decision.get("action_args") or {}
-        from .run_service import run_lifecycle_hook
-        # ── before_tool 钩子：工具权限拦截或参数改写 ──
-        bt_state, bt_traces = run_lifecycle_hook(db, agent, plugin_ctx, "before_tool",
-                                                 {"tool": action, "args": args})
-        for tr in bt_traces:
-            steps.append({"step": "before_tool", "index": len(steps) + 1, "thought": "",
-                          "action": "before_tool", "action_args": {"tool": action},
-                          "observation": str(tr.get("result") or tr.get("error") or "")[:500],
-                          "plugin": tr.get("plugin", "")})
-        args = bt_state.get("args", args)
-        step["action_args"] = args
-        # 实时输出：即将调用的工具
-        emit({"type": "tool", "index": step_no, "action": action, "args": args})
-        # 循环检测：同一工具调用超过 2 次，强制提示 LLM 换策略或收尾
-        call_counts[action] = call_counts.get(action, 0) + 1
-        if bt_state.get("block"):
-            observation = f"[插件拦截] {bt_state.get('block_message') or '禁止调用该工具'}"
+        wm_m = re.search(r"已归档至\s*#?(\d+)", zone_b_text)
+        zone_b_meta = {
+            "topics_count": len(re.findall(r"\[T_\w+\]", zone_b_text)),
+            "archived_watermark_seq": int(wm_m.group(1)) if wm_m else 0,
+        }
+
+        # 每个插件作为独立的前置步骤（step=阶段名，兼容原轨迹格式；index=序号）
+        steps = [{"step": t["stage"], "index": i, "thought": "", "action": t["stage"],
+                  "action_args": {}, "observation": str(t.get("result") or t.get("error") or "")[:500],
+                  "plugin": t.get("plugin", "")}
+                 for i, t in enumerate(plugin_traces, 1)]
+        # 若 before_llm 插件直接拦截请求，不调用 LLM，立刻返回安全提示
+        if getattr(plugin_ctx, "_blocked", False):
+            msg_block = getattr(plugin_ctx, "_block_message", "请求已被安全插件拦截")
+            emit({"type": "content", "text": msg_block})
+            return {"answer": msg_block, "steps": steps, "status": "succeeded", "files": [], "context_usage": {}}
+
+        # Zone C（近期活动对话热窗口）：优先用短期记忆裁剪后的热窗口，否则按配置窗口兜底
+        from ..config import get_settings
+        if getattr(plugin_ctx, "hot_history", None) is not None:
+            _hist = list(plugin_ctx.hot_history)
         else:
-            observation = tool_registry.invoke(db, agent, action, args)
-            # ── after_tool 钩子：工具结果脱敏/过滤/审计 ──
-            at_state, at_traces = run_lifecycle_hook(db, agent, plugin_ctx, "after_tool",
-                                                     {"tool": action, "args": args, "observation": str(observation)})
-            for tr in at_traces:
-                steps.append({"step": "after_tool", "index": len(steps) + 1, "thought": "",
-                              "action": "after_tool", "action_args": {"tool": action},
+            _limit = get_settings().llm_history_limit
+            _hist = _raw_hist[-_limit:] if _limit > 0 else _raw_hist
+
+        # Zone D（尾部易变挂载区）：意图 + 当轮 RAG 检索片段/压缩视图 + 当轮用户输入/压缩视图
+        rag_raw_text = ""
+        if getattr(plugin_ctx, "retrieved_chunks", None):
+            chunk_lim = 1200 if getattr(plugin_ctx, "compressed", False) else 800
+            rag_raw_text = "知识库片段：\n" + "\n---\n".join(
+                f"[{c.get('title','')}] {c.get('text','')[:chunk_lim]}" for c in plugin_ctx.retrieved_chunks[:8]
+            )
+        rag_view_text = str(getattr(plugin_ctx, "zone_d_rag_view", "") or "").strip() or rag_raw_text
+        user_view_text = str(getattr(plugin_ctx, "zone_d_user_view", "") or "").strip() or goal
+        intent_line = f"[意图识别：{plugin_ctx.intent}]\n\n" if getattr(plugin_ctx, "intent", None) else ""
+        zone_d_initial_parts = [p for p in (rag_view_text, user_view_text) if p]
+        zone_d_initial = intent_line + "\n\n".join(zone_d_initial_parts)
+
+        zone_d_start_idx = len(_hist)
+        messages = [*_hist, {"role": "user", "content": zone_d_initial}]
+
+        raw_user_tokens = zone_d_guard.estimate_tokens(goal)
+        raw_rag_tokens = zone_d_guard.estimate_tokens(rag_raw_text)
+        raw_tool_tokens_acc = 0
+        zd_initial_user_tokens = zone_d_guard.estimate_tokens(user_view_text)
+        zd_initial_rag_tokens = zone_d_guard.estimate_tokens(rag_view_text) + zone_d_guard.estimate_tokens(intent_line)
+
+        answer, status = "", "failed"
+        delivered_files: list[dict] = []   # 本次运行交付的文件
+        call_counts: dict[str, int] = {}   # 工具调用次数（检测循环）
+        seen_recall_sigs: set[str] = set() # 本轮短期记忆召回参数去重（防同参数重复调用）
+        seen_buf_sigs: set[str] = set()    # 本轮 Zone D 游标精读参数去重
+        buf_reads_count = 0
+        last_context_usage: dict = {}
+
+        def _scan_delivered(obs_text: str) -> None:
+            for line in str(obs_text or "").splitlines():
+                if line.startswith("[交付文件]"):
+                    parts = [p.strip() for p in line[len("[交付文件]"):].split("|")]
+                    if len(parts) >= 2:
+                        f = {"name": parts[0], "url": parts[1],
+                             "size": int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0}
+                        if f not in delivered_files:
+                            delivered_files.append(f)
+                        emit({"type": "file", **f})
+
+        def _build_and_emit_usage(req_msgs: list[dict], *, aged_cnt: int = 0, cb_level: int = 0) -> dict:
+            pad = zone_d_guard.load_scratchpad_with_disk_fallback(session_key, agent_id=agent.id) if zone_d_active else None
+            if pad is not None:
+                pad.aged_steps_count = max(pad.aged_steps_count, aged_cnt)
+                pad.buffer_reads_count = max(pad.buffer_reads_count, buf_reads_count)
+            z_c = req_msgs[:zone_d_start_idx] if zone_d_start_idx <= len(req_msgs) else req_msgs
+            z_d_tail = req_msgs[zone_d_start_idx + 1:] if zone_d_start_idx + 1 <= len(req_msgs) else []
+            tool_obs_tk = sum(
+                zone_d_guard.estimate_tokens(str(m.get("content") or ""))
+                for m in z_d_tail if m.get("role") == "user"
+            )
+            react_dec_tk = sum(
+                zone_d_guard.estimate_tokens(str(m.get("content") or ""))
+                for m in z_d_tail if m.get("role") == "assistant"
+            )
+            init_d_msg = str(req_msgs[zone_d_start_idx].get("content") or "") if 0 <= zone_d_start_idx < len(req_msgs) else ""
+            # 若终极熔断二/三级改写了 zone_d_initial，则按比例反映到 current_user_tokens
+            eff_user_tk = min(zd_initial_user_tokens, zone_d_guard.estimate_tokens(init_d_msg)) if init_d_msg else 0
+            eff_rag_tk = max(0, zone_d_guard.estimate_tokens(init_d_msg) - eff_user_tk) if rag_view_text or intent_line else 0
+            snap = zone_d_guard.build_context_usage_snapshot(
+                model=effective_model,
+                cfg=zone_d_cfg,
+                zone_a_parts=zone_a_parts,
+                zone_b_tokens=zone_d_guard.estimate_tokens(zone_b_text),
+                zone_b_meta=zone_b_meta,
+                zone_c_messages=z_c,
+                zone_d_user_tokens=eff_user_tk,
+                zone_d_rag_tokens=eff_rag_tk,
+                zone_d_tool_tokens=tool_obs_tk,
+                zone_d_react_decision_tokens=react_dec_tk,
+                raw_user_tokens=raw_user_tokens,
+                raw_rag_tokens=raw_rag_tokens,
+                raw_tool_tokens=raw_tool_tokens_acc,
+                pad=pad,
+                plugin_active=zone_d_active,
+                stm_active=stm_active,
+                aged_steps_count=aged_cnt,
+                circuit_breaker_level=cb_level,
+            )
+            emit({"type": "context_usage", "usage": snap})
+            return snap
+
+        req_sys, req_msgs = full_system, messages
+        for i in range(max_steps):
+            step_no = len(plugin_traces) + i + 1
+            if zone_d_active:
+                stub_cap = int((zone_d_cfg or {}).get("zone_d_react_stub_max_tokens") or 250)
+                req_msgs, aged_cnt = zone_d_guard.age_react_messages(messages, zone_d_start_idx, stub_max_tokens=stub_cap)
+                req_sys, req_msgs, cb_level = zone_d_guard.enforce_pre_gateway_circuit_breaker(
+                    full_system, req_msgs, zone_d_start_idx, model=effective_model, cfg=zone_d_cfg,
+                )
+            else:
+                req_sys, req_msgs, aged_cnt, cb_level = full_system, messages, 0, 0
+            last_context_usage = _build_and_emit_usage(req_msgs, aged_cnt=aged_cnt, cb_level=cb_level)
+
+            decision = _decide(db, req_sys, req_msgs, model=effective_model, emit=emit)
+            if not decision:
+                # LLM 决策失败：降级用一次普通回答
+                raw, _, _ = ModelGateway(db).complete(fallback_system, req_msgs, model=effective_model)
+                answer = "" if "[mock-llm]" in raw else raw
+                status = "succeeded" if answer else "failed"
+                steps.append({"step": "fallback", "index": step_no, "thought": "",
+                              "action": "fallback", "action_args": {},
+                              "observation": "LLM未返回结构化决策，降级直答"})
+                break
+
+            thought = str(decision.get("thought", ""))
+            action = str(decision.get("action", ""))
+            step = {"step": action or "final", "index": step_no, "thought": thought,
+                    "action": action, "action_args": decision.get("action_args", {})}
+            # 实时输出：每一步的思考
+            if thought:
+                emit({"type": "thought", "index": step_no, "text": thought})
+
+            if action == "final" or not action:
+                answer = str(decision.get("answer", ""))
+                if not answer:
+                    # LLM 给了 decision 但没填 answer（网关异常时常见）：降级直答
+                    raw, _, _ = ModelGateway(db).complete(fallback_system, req_msgs, model=effective_model)
+                    answer = "" if "[mock-llm]" in raw else raw
+                    step["action"] = "fallback"
+                    step["observation"] = "LLM未给出答案，降级直答"
+                status = "succeeded" if answer else "failed"
+                steps.append(step)
+                if answer:
+                    emit({"type": "content", "text": answer})
+                break
+
+            args = decision.get("action_args") or {}
+            # ── before_tool 钩子：工具权限拦截或参数改写 ──
+            bt_state, bt_traces = run_lifecycle_hook(db, agent, plugin_ctx, "before_tool",
+                                                     {"tool": action, "args": args})
+            for tr in bt_traces:
+                steps.append({"step": "before_tool", "index": len(steps) + 1, "thought": "",
+                              "action": "before_tool", "action_args": {"tool": action},
                               "observation": str(tr.get("result") or tr.get("error") or "")[:500],
                               "plugin": tr.get("plugin", "")})
-            if at_state.get("block"):
-                observation = f"[插件拦截] {at_state.get('block_message') or '工具结果已被拦截'}"
-            elif isinstance(at_state.get("observation"), str):
-                observation = at_state["observation"]
-        step["observation"] = str(observation)[:2000]
-        steps.append(step)
-        # 实时输出：工具执行结果
-        emit({"type": "observation", "index": step_no, "action": action,
-              "text": str(observation)[:1500]})
-        # 交付文件：收集到结果（供 A2A/委托链透传）+ 实时事件
-        for line in str(observation).splitlines():
-            if line.startswith("[交付文件]"):
-                parts = [p.strip() for p in line[len("[交付文件]"):].split("|")]
-                if len(parts) >= 2:
-                    f = {"name": parts[0], "url": parts[1],
-                         "size": int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0}
-                    if f not in delivered_files:
-                        delivered_files.append(f)
-                    emit({"type": "file", **f})
-        # 把观察回灌给 LLM 继续决策
-        messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
-        hint = ""
-        if call_counts[action] >= 2:
-            hint = (f"\n\n⚠️ 工具「{action}」已连续调用 {call_counts[action]} 次。"
-                    "不要再用相同参数重复调用：要么换不同工具/参数，要么基于已有信息直接给出 final 答案。")
-        messages.append({"role": "user", "content":
-                         f"工具「{action}」的结果：\n{observation}\n\n继续你的决策。{hint}"})
+            args = bt_state.get("args", args)
+            step["action_args"] = args
+            # 实时输出：即将调用的工具
+            emit({"type": "tool", "index": step_no, "action": action, "args": args})
+            # 循环检测：同一工具调用超过 2 次，强制提示 LLM 换策略或收尾
+            call_counts[action] = call_counts.get(action, 0) + 1
+            if bt_state.get("block"):
+                observation = f"[插件拦截] {bt_state.get('block_message') or '禁止调用该工具'}"
+            else:
+                dup_recall = False
+                dup_buf = False
+                if action == "recall_short_term_memory" and isinstance(args, dict):
+                    recall_sig = json.dumps({
+                        "topic_id": str(args.get("topic_id") or "").strip(),
+                        "turn_range": str(args.get("turn_range") or "").strip(),
+                        "query": str(args.get("query") or "").strip(),
+                    }, sort_keys=True, ensure_ascii=False)
+                    if recall_sig in seen_recall_sigs:
+                        dup_recall = True
+                    else:
+                        seen_recall_sigs.add(recall_sig)
+                elif action == "read_zone_d_buffer" and isinstance(args, dict):
+                    buf_sig = json.dumps({
+                        "buf_id": str(args.get("buf_id") or "").strip(),
+                        "line_range": str(args.get("line_range") or "").strip(),
+                        "keyword": str(args.get("keyword") or "").strip(),
+                        "json_filter": str(args.get("json_filter") or "").strip(),
+                        "offset": int(args.get("offset") or 0),
+                    }, sort_keys=True, ensure_ascii=False)
+                    if buf_sig in seen_buf_sigs:
+                        dup_buf = True
+                    else:
+                        seen_buf_sigs.add(buf_sig)
+                if dup_recall:
+                    observation = "该区间原文已在上方工具结果中完整提供，请直接基于已有原文作答，无需重复调取。"
+                elif dup_buf:
+                    observation = "该暂存句柄的相同切片已在上方工具结果中提供，请直接基于已有内容继续分析或换不同区间/偏移量读取。"
+                else:
+                    if action == "read_zone_d_buffer":
+                        buf_reads_count += 1
+                    raw_observation = tool_registry.invoke(db, agent, action, args)
+                    raw_obs_str = str(raw_observation)
+                    raw_tool_tokens_acc += zone_d_guard.estimate_tokens(raw_obs_str)
+                    _scan_delivered(raw_obs_str)
+                    # P1 实时事件透传：plan_manage 进度板 + ask_user 人机挂起
+                    from . import p1_tools_service
+                    plan_ev = p1_tools_service.extract_plan_event(raw_obs_str)
+                    if plan_ev:
+                        emit({"type": "plan", **plan_ev})
+                    ask_ev = p1_tools_service.extract_ask_user_event(raw_obs_str)
+                    if ask_ev:
+                        emit({"type": "ask_user", **ask_ev})
+                        step["observation"] = raw_obs_str[:2000]
+                        steps.append(step)
+                        answer = p1_tools_service.format_ask_user_reply(ask_ev)
+                        emit({"type": "content", "text": answer})
+                        break
+                    # ── after_tool 钩子：工具结果脱敏/过滤/Zone D 压缩/审计 ──
+                    at_state, at_traces = run_lifecycle_hook(db, agent, plugin_ctx, "after_tool",
+                                                             {"tool": action, "args": args, "observation": raw_obs_str})
+                    for tr in at_traces:
+                        steps.append({"step": "after_tool", "index": len(steps) + 1, "thought": "",
+                                      "action": "after_tool", "action_args": {"tool": action},
+                                      "observation": str(tr.get("result") or tr.get("error") or "")[:500],
+                                      "plugin": tr.get("plugin", "")})
+                    if at_state.get("block"):
+                        observation = f"[插件拦截] {at_state.get('block_message') or '工具结果已被拦截'}"
+                    elif isinstance(at_state.get("observation"), str):
+                        observation = at_state["observation"]
+                    else:
+                        observation = raw_observation
+            step["observation"] = str(observation)[:2000]
+            steps.append(step)
+            # 实时输出：工具执行结果
+            emit({"type": "observation", "index": step_no, "action": action,
+                  "text": str(observation)[:1500]})
+            # 交付文件（压缩后再扫一次兼容插件改写后的交付行，已去重）
+            _scan_delivered(str(observation))
+            # 把观察回灌给 LLM 继续决策（recall/buffer 原文仅驻留 Zone D 本轮 messages）
+            messages.append({"role": "assistant", "content": json.dumps(decision, ensure_ascii=False)})
+            hint = ""
+            if call_counts[action] >= 2:
+                hint = (f"\n\n⚠️ 工具「{action}」已连续调用 {call_counts[action]} 次。"
+                        "不要再用相同参数重复调用：要么换不同工具/参数，要么基于已有信息直接给出 final 答案。")
+            messages.append({"role": "user", "content":
+                             f"工具「{action}」的结果：\n{observation}\n\n继续你的决策。{hint}"})
 
-    def _clean(a: str) -> str:
-        """降级直答若又吐出 ReAct JSON，提取其中的 answer/thought 或重写，绝不把 JSON 原文给用户。"""
-        a = (a or "").strip()
-        if not (a.startswith("{") and a.endswith("}")):
-            return a
-        try:
-            d = json.loads(a)
-            if isinstance(d, dict):
-                return str(d.get("answer") or d.get("thought") or "").strip()
-        except Exception:
-            pass
-        return ""
-
-    if status == "failed" or not answer or (answer.startswith("{") and answer.endswith("}")):
-        # 步数耗尽/答案仍是决策 JSON：用已收集的工具结果做一次干净总结
-        observations = [s.get("observation", "") for s in steps if s.get("observation")]
-        if observations:
-            summary = "\n---\n".join(observations[-5:])
-            file_note = ""
-            if delivered_files:
-                file_note = "\n已生成文件：" + "、".join(f["name"] for f in delivered_files) + "（见下方下载卡片）"
+        def _clean(a: str) -> str:
+            """降级直答若又吐出 ReAct JSON，提取其中的 answer/thought 或重写，绝不把 JSON 原文给用户。"""
+            a = (a or "").strip()
+            if not (a.startswith("{") and a.endswith("}")):
+                return a
             try:
-                raw, _, _ = ModelGateway(db).complete(
-                    identity,
-                    [{"role": "user", "content":
-                      f"用户目标：{goal}\n\n已执行步骤获取的信息：\n{summary}{file_note}\n\n"
-                      "请直接用自然语言向用户总结结果（不要输出任何JSON或代码块）；"
-                      "若信息不足，如实说明缺什么。"}],
-                    model=agent.model or "",
-                )
-                answer = _clean("" if "[mock-llm]" in raw else raw)
-                status = "succeeded" if answer else status
+                d = json.loads(a)
+                if isinstance(d, dict):
+                    return str(d.get("answer") or d.get("thought") or "").strip()
             except Exception:
                 pass
-        if not answer:
-            answer = _clean(answer) or "任务未在限定步数内完成，且网关未返回可用结果。请稍后重试或简化需求。"
-            status = "succeeded" if answer and "网关未返回" not in answer else "failed"
-    else:
-        answer = _clean(answer) or answer
-    # ── after_llm 钩子：输出合规审核/脱敏 + 长期记忆持久化 ──
-    from .run_service import run_lifecycle_hook
-    al_state, al_traces = run_lifecycle_hook(db, agent, plugin_ctx, "after_llm", {"answer": answer})
-    if al_state.get("block"):
-        answer = str(al_state.get("block_message") or "回答触发合规策略，已拦截")
-    elif isinstance(al_state.get("answer"), str):
-        answer = al_state["answer"]
-    for ah in al_traces:
-        steps.append({"step": ah["stage"], "index": len(steps) + 1, "thought": "",
-                      "action": ah["stage"], "action_args": {},
-                      "observation": str(ah.get("result") or ah.get("error") or "")[:300],
-                      "plugin": ah.get("plugin", "")})
-    return {"answer": answer, "steps": steps, "status": status, "files": delivered_files}
+            return ""
+
+        if status == "failed" or not answer or (answer.startswith("{") and answer.endswith("}")):
+            # 步数耗尽/答案仍是决策 JSON：用已收集的工具结果做一次干净总结
+            observations = [s.get("observation", "") for s in steps if s.get("observation")]
+            if observations:
+                summary = "\n---\n".join(observations[-5:])
+                file_note = ""
+                if delivered_files:
+                    file_note = "\n已生成文件：" + "、".join(f["name"] for f in delivered_files) + "（见下方下载卡片）"
+                try:
+                    raw, _, _ = ModelGateway(db).complete(
+                        fallback_system,
+                        [{"role": "user", "content":
+                          f"用户目标：{user_view_text}\n\n已执行步骤获取的信息：\n{summary}{file_note}\n\n"
+                          "请直接用自然语言向用户总结结果（不要输出任何JSON或代码块）；"
+                          "若信息不足，如实说明缺什么。"}],
+                        model=effective_model,
+                    )
+                    answer = _clean("" if "[mock-llm]" in raw else raw)
+                    status = "succeeded" if answer else status
+                except Exception:
+                    pass
+            if not answer:
+                answer = _clean(answer) or "任务未在限定步数内完成，且网关未返回可用结果。请稍后重试或简化需求。"
+                status = "succeeded" if answer and "网关未返回" not in answer else "failed"
+        else:
+            answer = _clean(answer) or answer
+
+        # 构造轻量 tool_digest（Zone D 阅后即焚：recall 与 buffer 精读仅保留参数与字符量摘要）
+        tool_digest: list[dict] = []
+        for st in steps:
+            act = st.get("action") or ""
+            if not act or act in ("final", "fallback", "rag", "rag/before", "rag/after", "agent/pre-step", "before_tool", "after_tool"):
+                continue
+            if act in ("recall_short_term_memory", "read_zone_d_buffer"):
+                tool_digest.append({
+                    "tool": act,
+                    "args": st.get("action_args") or {},
+                    "chars": len(str(st.get("observation") or "")),
+                })
+            else:
+                tool_digest.append({
+                    "tool": act,
+                    "args": st.get("action_args") or {},
+                    "brief": str(st.get("observation") or "")[:120],
+                })
+
+        # ── after_llm 钩子：确保 user_input 为 100% 原文以便短期记忆无损归档，并触发 Zone D 暂存清理 ──
+        plugin_ctx.user_input = goal
+        plugin_ctx.active_model = effective_model
+        al_state, al_traces = run_lifecycle_hook(
+            db, agent, plugin_ctx, "after_llm", {"answer": answer, "tool_digest": tool_digest, "model": effective_model},
+        )
+        if al_state.get("block"):
+            answer = str(al_state.get("block_message") or "回答触发合规策略，已拦截")
+        elif isinstance(al_state.get("answer"), str):
+            answer = al_state["answer"]
+        for ah in al_traces:
+            steps.append({"step": ah["stage"], "index": len(steps) + 1, "thought": "",
+                          "action": ah["stage"], "action_args": {},
+                          "observation": str(ah.get("result") or ah.get("error") or "")[:300],
+                          "plugin": ah.get("plugin", "")})
+        return {"answer": answer, "steps": steps, "status": status, "files": delivered_files, "context_usage": last_context_usage}
+    finally:
+        if "zone_d_active" in locals() and zone_d_active:
+            try:
+                zone_d_guard.clear_turn_scratch(session_key, agent.id)
+            except Exception:
+                pass
+        tool_registry.set_active_session_context(prev_session_key)
+        tool_registry.set_active_event_emitter(prev_emitter)

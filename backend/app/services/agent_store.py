@@ -52,6 +52,7 @@ def manifest_of(a: Agent) -> dict:
         "id": a.id, "name": a.name, "version": a.version,
         "description": a.description, "system_prompt": a.system_prompt,
         "model": a.model, "skill_keys": a.skill_keys or [],
+        "tool_keys": getattr(a, "tool_keys", None) or [],
         "plugins": plugins,
         "plugin_keys": pk, "plugin_config": a.plugin_config or {},
         "workflow": a.workflow or {}, "eval_set": a.eval_set or [],
@@ -111,7 +112,7 @@ def rebuild_agents_from_disk(db: Session) -> int:
             a = Agent(id=mf.get("id") or new_id("agent"), name=name, version=mf.get("version", 1))
             db.add(a)
             created += 1
-        for k in ("description", "system_prompt", "model", "skill_keys", "plugin_keys",
+        for k in ("description", "system_prompt", "model", "skill_keys", "tool_keys", "plugin_keys",
                   "plugin_config", "workflow", "eval_set", "forked_from",
                   "is_orchestrator", "sub_agents"):
             if k in mf:

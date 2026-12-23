@@ -81,7 +81,8 @@ class Agent(Base):
     system_prompt: Mapped[str] = mapped_column(Text, default="")
     model: Mapped[str] = mapped_column(String(64), default="")
     skill_keys: Mapped[list] = mapped_column(JSON, default=list)  # 依赖锁定的 Skill key 列表
-    plugin_keys: Mapped[dict] = mapped_column(JSON, default=dict)  # {"memory": "memory_simple", ...} 槽位→插件
+    tool_keys: Mapped[list] = mapped_column(JSON, default=list)   # 显式挂载的本地工具名称列表（自定义/平台操控工具）
+    plugin_keys: Mapped[dict] = mapped_column(JSON, default=dict)  # {"memory": "memory_short_term", ...} 槽位→插件
     plugin_config: Mapped[dict] = mapped_column(JSON, default=dict)  # 插件配置
     workflow: Mapped[dict] = mapped_column(JSON, default=dict)  # WorkflowNode DSL（图引用）
     eval_set: Mapped[list] = mapped_column(JSON, default=list)  # 评测用例 [{input, contains_any}]

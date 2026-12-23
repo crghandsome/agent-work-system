@@ -35,7 +35,7 @@ print("✓ 没装意图插件，不执行:", steps2)
 
 # 3. 装了 memory + intent + compress → 三个都自动执行，顺序正确
 a3 = make_agent(f"auto-all-{u}", {
-    "intent": "intent_keyword", "memory": "memory_simple", "compress": "compress_truncate"})
+    "intent": "intent_keyword", "memory": "memory_short_term", "compress": "compress_truncate"})
 r3 = run(a3)
 steps3 = [s["step"] for s in r3["steps"]]
 assert "intent" in steps3 and "memory" in steps3 and "compress" in steps3, steps3

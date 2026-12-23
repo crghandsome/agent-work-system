@@ -22,3 +22,5 @@ dsh-exports/*
 !dsh-exports/.gitkeep
 outputs/*
 !outputs/.gitkeep
+tools/*
+!tools/.gitkeep

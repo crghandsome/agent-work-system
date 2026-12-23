@@ -47,6 +47,13 @@ def mcp_root() -> Path:
     return d
 
 
+def tools_root() -> Path:
+    """本地工具市场根目录（项目可见：./tools/）。"""
+    d = artifacts_root() / "tools"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def mcp_dir(name: str) -> Path:
     return mcp_root() / name
 

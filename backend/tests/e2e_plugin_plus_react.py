@@ -10,7 +10,7 @@ c.post("/rag/documents/upload", files={"file": (f"kb-{u}.md",
 # 配了插件的 Agent：intent + memory + compress
 a = c.post("/agents", json={
     "name": f"both-{u}", "description": "客服助手",
-    "plugin_keys": {"intent": "intent_keyword", "memory": "memory_simple", "compress": "compress_truncate"},
+    "plugin_keys": {"intent": "intent_keyword", "memory": "memory_short_term", "compress": "compress_truncate"},
 }).json()
 
 r = c.post(f"/agents/{a['id']}/playground", json={"input": "退款政策是什么"})

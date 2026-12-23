@@ -68,7 +68,7 @@ def main() -> int:
             "description": "产品 FAQ 问答机器人",
             "system_prompt": "你是客服助手，回答简短准确。",
             "skill_keys": ["faq-assistant"],
-            "plugin_keys": {"memory": "memory_simple", "intent": "intent_keyword"},
+            "plugin_keys": {"memory": "memory_short_term", "intent": "intent_keyword"},
         },
     )
     r.raise_for_status()

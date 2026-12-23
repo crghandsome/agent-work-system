@@ -28,8 +28,18 @@ def get_session_factory() -> sessionmaker:
 
 
 def init_db() -> None:
-    """开发期自动建表；生产迁移后续引入 Alembic。"""
-    Base.metadata.create_all(get_engine())
+    """开发期自动建表与轻量列迁移；生产迁移后续引入 Alembic。"""
+    engine = get_engine()
+    Base.metadata.create_all(engine)
+    try:
+        from sqlalchemy import inspect, text
+
+        cols = {c["name"] for c in inspect(engine).get_columns("agents")}
+        if "tool_keys" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE agents ADD COLUMN tool_keys JSON"))
+    except Exception:
+        pass
 
 
 def get_db() -> Generator[Session, None, None]:

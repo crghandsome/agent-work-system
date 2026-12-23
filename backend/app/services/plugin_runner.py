@@ -33,6 +33,8 @@ def configured_hooks(cfg: dict) -> list[str]:
         valid = [h for h in raw if h in VALID_HOOKS]
         if valid:
             return valid
+    if cfg.get("behavior") in ("memory_short_term", "memory_echo"):
+        return ["before_llm", "after_llm"]
     return ["before_llm"]
 
 
@@ -199,6 +201,16 @@ def execute(plugin: Plugin, ctx, config: dict | None = None, *,
                 break
         ctx.intent = {"intent": intent, "confidence": confidence}
         return ctx.intent
+
+    if behavior == "memory_short_term":
+        from ..plugins.builtin import ShortTermMemoryPlugin
+
+        plug = ShortTermMemoryPlugin()
+        if hook == "after_llm":
+            if isinstance((hook_data or {}).get("tool_digest"), list):
+                ctx.tool_digest = list((hook_data or {}).get("tool_digest") or [])
+            return plug.after_run(ctx, str((hook_data or {}).get("answer") or ""), cfg)
+        return plug.apply(ctx, cfg)
 
     if behavior == "memory_echo":
         ctx.memory = [f"用户输入: {(ctx.user_input or '')[:100]}"]

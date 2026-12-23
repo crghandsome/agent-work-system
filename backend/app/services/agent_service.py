@@ -67,6 +67,7 @@ def validate_assembly(
 
 def create_agent(db: Session, *, name: str, description: str, system_prompt: str, model: str,
                  skill_keys: list[str], plugin_keys: dict[str, str] | list[str], plugin_config: dict,
+                 tool_keys: list[str] | None = None,
                  workflow: dict | None = None, eval_set: list[dict] | None = None,
                  forked_from: str = "", is_orchestrator: bool = False,
                  sub_agents: list[str] | None = None) -> tuple[Agent, list[dict]]:
@@ -110,6 +111,7 @@ def create_agent(db: Session, *, name: str, description: str, system_prompt: str
         system_prompt=system_prompt,
         model=model,
         skill_keys=skill_keys,
+        tool_keys=list(tool_keys or []),
         plugin_keys=norm_pk,
         plugin_config=plugin_config,
         workflow=workflow or {},
